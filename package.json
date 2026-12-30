@@ -1,7 +1,7 @@
 {
   "name": "dsh-quiz-draft",
-  "version": "1.0.4",
-  "description": "随堂点答：调用工具即在助手回复末尾生成对话内可交互试卷卡片（单选、多选、判断、翻页、查看全卷、收起与恢复），随消息滚动，作答后一键填入输入框草稿，由用户自行发送再批改。",
+  "version": "1.1.0",
+  "description": "随堂点答：在助手回复末尾生成对话内可交互试卷卡片（单选、多选、判断、翻页、查看全卷、收起与恢复），作答后一键填入输入框草稿；助手批改后选项按对错着色，并显示总分与分题型正确率。",
   "type": "module",
   "main": "index.js",
   "files": [
@@ -36,6 +36,7 @@
     "quiz",
     "随堂点答"
   ],
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/Prospect0430/dsh-quiz-draft.git"
@@ -44,7 +45,6 @@
   "bugs": {
     "url": "https://github.com/Prospect0430/dsh-quiz-draft/issues"
   },
-  "license": "MIT",
   "engines": {
     "node": ">=22.13.0"
   }

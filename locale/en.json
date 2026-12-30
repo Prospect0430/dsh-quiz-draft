@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Quiz Draft",
-    "description": "Generate an interactive quiz card at the end of the assistant's message (single choice, multiple choice, true/false, pagination, answer overview, collapse and reopen). It scrolls with the conversation instead of occupying the composer area. Fill your answers into the input draft with one click, then send them yourself for grading."
+    "description": "Generate an interactive quiz card at the end of the assistant's message (single choice, multiple choice, true/false, pagination, answer overview, collapse and reopen). Fill your answers into the input draft with one click, then send them yourself for grading. After the assistant submits grading, correct options turn green, wrongly selected options turn red, unselected options stay unchanged, and overall plus per-type accuracy is shown."
   }
 }
