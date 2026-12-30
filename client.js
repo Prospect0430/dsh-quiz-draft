@@ -20,21 +20,33 @@ window.__ModuleLoader__.load({
     const MAX_BLANKS = 8;
     const MAX_FILL_LENGTH = 160;
 
-    // 与 DSH 设计系统保持一致；变量缺失时退回可读的浅色值。
+    // 与 DSH / 壁纸主题保持一致，同时用不透明面板做底，避免壁纸或者透明令牌
+    // 让题卡、选项和批改颜色混在背景里影响可读性。语义色只负责边框/底色，
+    // 正文始终使用主题的主文字色，深色与浅色主题下都有足够的对比度。
+    const SURFACE = 'var(--we-panel-color, var(--dsw-alias-bg-layer-1, #ffffff))';
+    const INK_COLOR = 'var(--we-ink, var(--dsw-alias-label-primary, #1f2328))';
+    const MUTED_COLOR = 'var(--we-ink-2, var(--dsw-alias-label-secondary, #646b78))';
+    const BRAND_RAW = 'var(--dsw-alias-brand-primary, #0f6b57)';
+    const SUCCESS_RAW = 'var(--dsw-alias-status-success, #15803d)';
+    const DANGER_RAW = 'var(--dsw-alias-status-danger, #b42318)';
     const T = {
-      ink: 'var(--dsw-alias-label-primary, #1f2328)',
-      muted: 'var(--dsw-alias-label-secondary, #6b7280)',
-      card: 'var(--dsw-alias-bg-layer-1, transparent)',
-      soft: 'var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.10))',
-      line: 'var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.28))',
-      brand: 'var(--dsw-alias-brand-primary, #10634f)',
+      ink: INK_COLOR,
+      muted: MUTED_COLOR,
+      card: SURFACE,
+      soft: 'color-mix(in srgb, ' + INK_COLOR + ' 6%, ' + SURFACE + ')',
+      cardAlt: 'color-mix(in srgb, ' + INK_COLOR + ' 3.5%, ' + SURFACE + ')',
+      line: 'color-mix(in srgb, ' + INK_COLOR + ' 16%, ' + SURFACE + ')',
+      lineStrong: 'color-mix(in srgb, ' + INK_COLOR + ' 28%, ' + SURFACE + ')',
+      brand: 'color-mix(in srgb, ' + BRAND_RAW + ' 78%, ' + INK_COLOR + ')',
+      brandBg: 'color-mix(in srgb, ' + BRAND_RAW + ' 14%, ' + SURFACE + ')',
+      brandBorder: 'color-mix(in srgb, ' + BRAND_RAW + ' 68%, ' + INK_COLOR + ')',
       primaryBg: 'var(--dsw-alias-button-primary-fill, #0f6b57)',
       primaryInk: 'var(--dsw-alias-label-primary-foreground, #ffffff)',
-      danger: 'var(--dsw-alias-status-danger, #b42318)',
-      dangerBg: 'color-mix(in srgb, var(--dsw-alias-status-danger, #b42318) 14%, transparent)',
-      success: 'var(--dsw-alias-status-success, #15803d)',
-      successBg: 'color-mix(in srgb, var(--dsw-alias-status-success, #15803d) 15%, transparent)',
-      selectedBg: 'color-mix(in srgb, var(--dsw-alias-brand-primary, #10634f) 14%, transparent)',
+      success: 'color-mix(in srgb, ' + SUCCESS_RAW + ' 72%, ' + INK_COLOR + ')',
+      successBg: 'color-mix(in srgb, ' + SUCCESS_RAW + ' 15%, ' + SURFACE + ')',
+      danger: 'color-mix(in srgb, ' + DANGER_RAW + ' 72%, ' + INK_COLOR + ')',
+      dangerBg: 'color-mix(in srgb, ' + DANGER_RAW + ' 15%, ' + SURFACE + ')',
+      selectedBg: 'color-mix(in srgb, ' + BRAND_RAW + ' 14%, ' + SURFACE + ')',
     };
 
     const CARD_STYLE = {
@@ -45,11 +57,12 @@ window.__ModuleLoader__.load({
       color: T.ink,
       background: T.card,
       border: '1px solid ' + T.line,
-      borderRadius: '12px',
-      padding: '12px 14px',
-      fontSize: '14px',
-      lineHeight: 1.6,
+      borderRadius: '16px',
+      padding: '18px 20px',
+      fontSize: '14.5px',
+      lineHeight: 1.65,
       overflowWrap: 'anywhere',
+      boxShadow: '0 12px 32px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.08)',
     };
 
     /** 客户端兜底规范化（正常情况下拿到的是 Host presentationMeta 的结果）。 */
@@ -639,14 +652,17 @@ window.__ModuleLoader__.load({
       return Object.assign({
         font: 'inherit',
         fontSize: '13px',
-        lineHeight: 1.5,
+        fontWeight: 500,
+        lineHeight: 1.4,
         color: T.ink,
-        background: 'transparent',
+        background: T.soft,
         border: '1px solid ' + T.line,
-        borderRadius: '8px',
-        padding: '4px 10px',
+        borderRadius: '10px',
+        padding: '6px 12px',
+        minHeight: '32px',
         cursor: 'pointer',
         whiteSpace: 'nowrap',
+        boxSizing: 'border-box',
       }, extra || {});
     }
 
@@ -968,7 +984,6 @@ window.__ModuleLoader__.load({
             const value = typeof chosen[bi] === 'string' ? chosen[bi] : '';
             const tone = info && Array.isArray(info.blankTones) ? (info.blankTones[bi] || 'neutral') : 'neutral';
             if (graded) {
-              const toneColor = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : T.ink;
               const toneBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : T.soft;
               const toneBorder = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : T.line;
               return h('span', {
@@ -987,19 +1002,22 @@ window.__ModuleLoader__.load({
                   minWidth: '3.4em',
                   maxWidth: '100%',
                   margin: '0 2px',
-                  padding: '0 7px',
-                  border: '1px solid ' + toneBorder,
-                  borderRadius: '6px',
+                  padding: '1px 8px',
+                  border: '1.5px solid ' + toneBorder,
+                  borderRadius: '8px',
                   background: toneBg,
-                  color: toneColor,
-                  lineHeight: 1.7,
+                  color: T.ink,
+                  lineHeight: 1.65,
                   fontWeight: 600,
                   whiteSpace: 'pre-wrap',
                   overflowWrap: 'anywhere',
                 },
               },
                 h('span', null, value || '未填'),
-                tone !== 'neutral' ? h('span', { 'aria-hidden': 'true' }, tone === 'correct' ? '✓' : '✗') : null
+                tone !== 'neutral' ? h('span', {
+                  'aria-hidden': 'true',
+                  style: { color: tone === 'correct' ? T.success : T.danger, fontWeight: 700 },
+                }, tone === 'correct' ? '✓' : '✗') : null
               );
             }
             const width = Math.max(4.2, Math.min(22, (value.length || 2) + 2.8)) + 'em';
@@ -1030,15 +1048,15 @@ window.__ModuleLoader__.load({
                 minWidth: '4.2em',
                 maxWidth: '100%',
                 margin: '0 2px',
-                padding: '0 6px',
-                border: '1px solid ' + T.line,
-                borderBottom: '1px dashed ' + T.brand,
-                borderRadius: '6px',
-                background: T.soft,
+                padding: '1px 8px',
+                border: '1.5px solid ' + T.brandBorder,
+                borderBottom: '2px solid ' + T.brand,
+                borderRadius: '8px',
+                background: T.card,
                 color: T.ink,
                 font: 'inherit',
-                fontWeight: 500,
-                lineHeight: 1.65,
+                fontWeight: 600,
+                lineHeight: 1.55,
                 outlineOffset: '1px',
               },
             });
@@ -1058,8 +1076,12 @@ window.__ModuleLoader__.load({
           const blankTone = info
             ? (info.status === 'correct' ? 'correct' : info.status === 'wrong' ? 'wrong' : 'neutral')
             : 'neutral';
-          const blankColor = blankTone === 'correct' ? T.success : blankTone === 'wrong' ? T.danger : T.brand;
-          const blankBg = blankTone === 'correct' ? T.successBg : blankTone === 'wrong' ? T.dangerBg : T.selectedBg;
+          const blankBg = blankTone === 'correct'
+            ? T.successBg
+            : blankTone === 'wrong'
+              ? T.dangerBg
+              : (graded ? T.soft : T.brandBg);
+          const blankBorder = blankTone === 'correct' ? T.success : blankTone === 'wrong' ? T.danger : (graded ? T.line : T.brandBorder);
 
           // 题干空位：「（ ）」或「()」处插入可点击的答案空白。
           const stem = q.stem;
@@ -1085,19 +1107,19 @@ window.__ModuleLoader__.load({
               alignItems: 'baseline',
               justifyContent: 'center',
               verticalAlign: 'baseline',
-              padding: '0 2px',
-              margin: '0 2px',
-              lineHeight: 1.8,
+              padding: '0 5px',
+              margin: '0 3px',
+              lineHeight: 1.75,
               whiteSpace: 'nowrap',
               font: 'inherit',
               fontWeight: 600,
               fontVariantNumeric: 'tabular-nums',
-              color: blankColor,
+              color: T.ink,
               background: blankBg,
-              border: 0,
-              borderRadius: '6px',
-              cursor: 'pointer',
-              boxShadow: isOpen ? 'inset 0 0 0 1.5px ' + blankColor : 'none',
+              border: isOpen ? '1.5px solid ' + T.brandBorder : '1px solid ' + blankBorder,
+              borderRadius: '8px',
+              cursor: graded ? 'default' : 'pointer',
+              boxShadow: isOpen ? '0 0 0 2px ' + T.brandBg : 'none',
             },
             onClick: () => {
               setOpenIdx(isOpen ? null : idx);
@@ -1122,30 +1144,53 @@ window.__ModuleLoader__.load({
         const statusBadge = info ? h('span', {
           'data-quiz-status': info.status,
           style: {
-            display: 'inline-block',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '3px',
             fontSize: '12px',
             fontWeight: 600,
             marginRight: '6px',
-            padding: '0 6px',
+            padding: '1px 8px',
             borderRadius: '999px',
-            color: info.status === 'correct' ? T.success : info.status === 'wrong' ? T.danger : T.muted,
+            color: T.ink,
+            border: '1px solid ' + (info.status === 'correct' ? T.success : info.status === 'wrong' ? T.danger : T.line),
             background: info.status === 'correct' ? T.successBg : info.status === 'wrong' ? T.dangerBg : T.soft,
+            whiteSpace: 'nowrap',
           },
-        }, info.status === 'correct' ? '✓ 正确' : info.status === 'wrong' ? '✗ 错误' : '未作答') : null;
+        },
+          h('span', {
+            'aria-hidden': 'true',
+            style: { color: info.status === 'correct' ? T.success : info.status === 'wrong' ? T.danger : T.muted, fontWeight: 700 },
+          }, info.status === 'correct' ? '✓' : info.status === 'wrong' ? '✗' : '•'),
+          info.status === 'correct' ? '正确' : info.status === 'wrong' ? '错误' : '未作答'
+        ) : null;
 
         const stemEl = h('div', {
           style: {
             fontWeight: 600,
-            lineHeight: 1.85,
-            marginBottom: '7px',
-            paddingLeft: '2px',
+            lineHeight: 1.8,
+            marginBottom: '9px',
+            paddingLeft: '0',
+            color: T.ink,
             whiteSpace: 'pre-wrap',
             overflowWrap: 'anywhere',
             minWidth: 0,
           },
         },
           mixed ? h('span', {
-            style: { fontSize: '12px', fontWeight: 400, color: T.muted, marginRight: '6px' },
+            style: {
+              display: 'inline-block',
+              fontSize: '11.5px',
+              fontWeight: 500,
+              lineHeight: 1.6,
+              color: T.muted,
+              background: T.soft,
+              border: '1px solid ' + T.line,
+              borderRadius: '999px',
+              padding: '0 7px',
+              marginRight: '6px',
+              verticalAlign: '1px',
+            },
           }, q.type) : null,
           statusBadge,
           ...fillNodes
@@ -1158,24 +1203,26 @@ window.__ModuleLoader__.load({
           'aria-label': '第' + q.number + '题' + q.type + '快捷选择',
           style: {
             display: 'flex',
-            gap: '5px',
+            gap: '6px',
             width: 'fit-content',
             maxWidth: '100%',
             flexWrap: 'wrap',
             alignItems: 'center',
             border: '1px solid ' + T.line,
             background: T.card,
-            borderRadius: '13px',
-            padding: '6px',
-            margin: '5px 0 9px',
+            borderRadius: '12px',
+            padding: '7px 8px',
+            margin: '8px 0 4px',
+            boxShadow: '0 2px 8px rgba(0, 0, 0, 0.08)',
           },
         },
+          h('span', { style: { fontSize: '11.5px', color: T.muted, margin: '0 2px' } }, '快速选择'),
           q.options.map((text, oi) => {
             const selected = chosen.includes(oi);
             const keyText = q.type === '判断' ? text : (LETTERS[oi] || String(oi + 1));
             const tone = optionTone(oi);
             const toneColor = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : (selected ? T.brand : T.ink);
-            const toneBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : (selected ? T.selectedBg : 'transparent');
+            const toneBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : (selected ? T.selectedBg : T.card);
             return h('button', {
               key: oi,
               type: 'button',
@@ -1185,18 +1232,20 @@ window.__ModuleLoader__.load({
               disabled: graded,
               onClick: () => choose(idx, oi),
               style: {
-                minWidth: q.type === '判断' ? 'auto' : '30px',
-                height: '30px',
-                padding: q.type === '判断' ? '0 10px' : '0 6px',
-                border: '1px solid ' + (tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : selected ? T.brand : T.line),
-                borderRadius: '8px',
+                minWidth: q.type === '判断' ? 'auto' : '34px',
+                height: '34px',
+                padding: q.type === '判断' ? '0 12px' : '0 8px',
+                boxSizing: 'border-box',
+                border: '1.5px solid ' + (tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : selected ? T.brandBorder : T.line),
+                borderRadius: '9px',
                 background: toneBg,
                 color: toneColor,
                 font: 'inherit',
                 fontSize: '13px',
-                fontWeight: selected || tone !== 'neutral' ? 600 : 400,
+                fontWeight: selected || tone !== 'neutral' ? 600 : 500,
                 lineHeight: 1,
                 cursor: graded ? 'default' : 'pointer',
+                opacity: 1,
               },
             }, keyText);
           }),
@@ -1204,11 +1253,11 @@ window.__ModuleLoader__.load({
             type: 'button',
             onClick: () => setOpenIdx(null),
             style: {
-              height: '30px',
-              padding: '0 10px',
+              height: '34px',
+              padding: '0 11px',
               border: '1px solid ' + T.line,
-              borderRadius: '8px',
-              background: 'transparent',
+              borderRadius: '9px',
+              background: T.card,
               color: T.muted,
               font: 'inherit',
               fontSize: '13px',
@@ -1218,16 +1267,21 @@ window.__ModuleLoader__.load({
           }, '收起')
         ) : null;
 
-        const choices = isFill ? null : h('div', { style: { display: 'grid', gap: '1px', marginTop: '4px' } },
+        const choices = isFill ? null : h('div', { style: { display: 'grid', gap: '7px', marginTop: '6px' } },
           q.options.map((text, oi) => {
             const selected = chosen.includes(oi);
             const keyText = q.type === '判断' ? '' : (LETTERS[oi] || String(oi + 1));
             const tone = optionTone(oi);
-            const toneColor = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : (selected ? T.brand : T.ink);
-            const toneBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : (selected ? T.selectedBg : 'transparent');
+            const isCorrect = tone === 'correct';
+            const isWrong = tone === 'wrong';
+            const toneBorder = isCorrect ? T.success : isWrong ? T.danger : (selected ? T.brandBorder : T.line);
+            const toneBg = isCorrect ? T.successBg : isWrong ? T.dangerBg : (selected ? T.selectedBg : T.card);
+            const badgeBg = isCorrect ? T.successBg : isWrong ? T.dangerBg : (selected ? T.selectedBg : T.soft);
+            const badgeBorder = isCorrect ? T.success : isWrong ? T.danger : (selected ? T.brandBorder : T.line);
             const mark = graded
-              ? (tone === 'correct' ? '✓' : tone === 'wrong' ? '✗' : null)
-              : (selected ? '✓' : null);
+              ? (isCorrect ? '✓ 正确' : isWrong ? '✗ 错选' : '')
+              : (selected ? '✓ 已选' : '');
+            const markColor = isCorrect ? T.success : isWrong ? T.danger : T.brand;
             return h('button', {
               key: oi,
               type: 'button',
@@ -1238,28 +1292,61 @@ window.__ModuleLoader__.load({
               onClick: () => choose(idx, oi),
               style: {
                 display: 'flex',
-                gap: '5px',
-                alignItems: 'baseline',
-                width: 'fit-content',
+                gap: '10px',
+                alignItems: 'center',
+                width: '100%',
                 maxWidth: '100%',
+                minHeight: '44px',
+                boxSizing: 'border-box',
                 textAlign: 'left',
                 lineHeight: 1.55,
-                padding: '4px 8px 4px 3px',
-                border: tone === 'correct' ? '1px solid ' + T.success : tone === 'wrong' ? '1px solid ' + T.danger : (graded ? '1px solid transparent' : 0),
-                borderRadius: '6px',
+                padding: q.type === '判断' ? '8px 13px' : '8px 12px',
+                border: (isCorrect || isWrong || selected || !graded ? '1.5px' : '1px') + ' solid ' + toneBorder,
+                borderRadius: '10px',
                 background: toneBg,
-                color: toneColor,
+                color: T.ink,
                 font: 'inherit',
-                fontSize: 'inherit',
+                fontSize: '14px',
+                fontWeight: selected || isCorrect || isWrong ? 600 : 500,
                 cursor: graded ? 'default' : 'pointer',
                 opacity: 1,
+                transition: 'background-color 120ms ease, border-color 120ms ease',
               },
             },
               q.type !== '判断' ? h('span', {
-                style: { minWidth: '1.15em', flex: 'none', fontVariantNumeric: 'tabular-nums', fontWeight: selected || tone !== 'neutral' ? 600 : 400 },
-              }, keyText + '.') : null,
-              h('span', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', minWidth: 0 } }, text),
-              mark ? h('span', { style: { marginLeft: '3px', fontWeight: 600 }, 'aria-hidden': 'true' }, mark) : null
+                'aria-hidden': 'true',
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: '26px',
+                  height: '26px',
+                  flex: 'none',
+                  borderRadius: '8px',
+                  border: '1px solid ' + badgeBorder,
+                  background: badgeBg,
+                  color: T.ink,
+                  fontSize: '12.5px',
+                  fontWeight: 700,
+                  lineHeight: 1,
+                  fontVariantNumeric: 'tabular-nums',
+                },
+              }, keyText) : null,
+              h('span', { style: { flex: '1 1 auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', minWidth: 0 } }, text),
+              mark ? h('span', {
+                'aria-hidden': 'true',
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  marginLeft: 'auto',
+                  flex: 'none',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  color: markColor,
+                  whiteSpace: 'nowrap',
+                },
+              }, mark) : null
             );
           })
         );
@@ -1267,20 +1354,34 @@ window.__ModuleLoader__.load({
         const fillAnswerLine = isFill && graded && info ? h('div', {
           'data-quiz-correct-answer': info.correctKey,
           style: {
-            margin: '-3px 0 8px 2px',
-            fontSize: '12.5px',
-            lineHeight: 1.65,
-            color: T.success,
+            margin: '-2px 0 4px',
+            padding: '8px 10px',
+            borderLeft: '3px solid ' + T.success,
+            borderRadius: '8px',
+            background: T.successBg,
+            fontSize: '13px',
+            lineHeight: 1.7,
+            color: T.ink,
             whiteSpace: 'pre-wrap',
             overflowWrap: 'anywhere',
           },
-        }, '正确答案：' + (info.correctNorm.some(Boolean) ? fillDisplay(info.correctParts) : '未提供')) : null;
+        },
+          h('span', { style: { color: T.muted, marginRight: '6px' } }, '正确答案'),
+          h('b', { style: { fontWeight: 600 } }, info.correctNorm.some(Boolean) ? fillDisplay(info.correctParts) : '未提供')
+        ) : null;
 
         return h('section', {
           key: idx,
           'data-quiz-item': idx,
           'aria-label': '第' + q.number + '题，' + q.type,
-          style: { marginBottom: '14px', minWidth: 0 },
+          style: {
+            marginBottom: '10px',
+            minWidth: 0,
+            padding: '13px 14px',
+            background: T.cardAlt,
+            border: '1px solid ' + T.line,
+            borderRadius: '12px',
+          },
         }, stemEl, fillAnswerLine, tray, choices);
       }
 
@@ -1290,8 +1391,8 @@ window.__ModuleLoader__.load({
       for (let i = startIdx; i < endIdx; i += 1) visibleIdx.push(i);
 
       const mapSection = h('section', { 'aria-label': '查看全卷', style: { marginTop: '4px' } },
-        h('h3', { style: { margin: '0 0 8px', fontSize: '13px', fontWeight: 600, color: T.ink } }, graded ? '点击题号查看对应题目' : '点击题号返回作答'),
-        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', margin: '0 0 10px' } },
+        h('h3', { style: { margin: '0 0 10px', fontSize: '13px', fontWeight: 600, color: T.ink } }, graded ? '点击题号查看对应题目' : '点击题号返回作答'),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', margin: '0 0 12px' } },
           questions.map((q, idx) => {
             const ans = answerOf(q, idx);
             const info = gradeInfoOf(idx);
@@ -1301,7 +1402,6 @@ window.__ModuleLoader__.load({
             const gradeWord = info
               ? (info.status === 'correct' ? '，回答正确' : info.status === 'wrong' ? '，回答错误' : '，未作答')
               : '';
-            const tileColor = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : T.ink;
             const tileBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : T.soft;
             const tileBorder = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : T.line;
             return h('button', {
@@ -1313,12 +1413,12 @@ window.__ModuleLoader__.load({
               style: {
                 display: 'inline-flex',
                 alignItems: 'baseline',
-                gap: '4px',
-                border: '1px solid ' + tileBorder,
+                gap: '5px',
+                border: '1.5px solid ' + tileBorder,
                 background: tileBg,
-                borderRadius: '8px',
-                padding: '4px 8px',
-                color: tileColor,
+                borderRadius: '9px',
+                padding: '5px 10px',
+                color: T.ink,
                 font: 'inherit',
                 fontSize: '13px',
                 lineHeight: 1.5,
@@ -1328,19 +1428,20 @@ window.__ModuleLoader__.load({
               h('span', null, q.number + '.'),
               h('b', {
                 style: {
-                  fontWeight: ans || tone !== 'neutral' ? 600 : 400,
-                  color: tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : (ans ? T.brand : T.muted),
+                  fontWeight: ans || tone !== 'neutral' ? 600 : 500,
+                  color: ans || tone !== 'neutral' ? T.ink : T.muted,
                 },
               }, ans || '未答')
             );
           })
         ),
-        h('p', { style: { margin: '0 0 4px', fontSize: '12.5px', color: T.muted } }, graded ? '作答预览' : '输入框预览'),
+        h('p', { style: { margin: '0 0 6px', fontSize: '12.5px', color: T.muted } }, graded ? '作答预览' : '输入框预览'),
         h('div', {
           style: {
-            padding: '10px',
-            background: T.soft,
-            borderRadius: '9px',
+            padding: '11px 12px',
+            background: T.cardAlt,
+            border: '1px solid ' + T.line,
+            borderRadius: '10px',
             fontSize: '13px',
             whiteSpace: 'pre-wrap',
             overflowWrap: 'anywhere',
@@ -1374,11 +1475,18 @@ window.__ModuleLoader__.load({
       const statsRow = graded ? h('div', {
         role: 'group',
         'aria-label': '分题型正确率',
-        style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap', margin: '-2px 0 12px' },
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(132px, 1fr))',
+          gap: '8px',
+          alignItems: 'stretch',
+          margin: '10px 0 12px',
+        },
       },
-        h('span', { style: { fontSize: '12px', color: T.muted, marginRight: '2px' } }, '分题型正确率'),
+        h('div', {
+          style: { gridColumn: '1 / -1', fontSize: '12px', fontWeight: 600, color: T.muted, marginBottom: '-1px' },
+        }, '分题型正确率'),
         typeStats.map((s) => {
-          const toneColor = s.pct === 100 ? T.success : s.pct === 0 ? T.danger : T.ink;
           const toneBg = s.pct === 100 ? T.successBg : s.pct === 0 ? T.dangerBg : T.soft;
           const toneBorder = s.pct === 100 ? T.success : s.pct === 0 ? T.danger : T.line;
           return h('span', {
@@ -1386,21 +1494,22 @@ window.__ModuleLoader__.load({
             'data-quiz-stat': s.type,
             style: {
               display: 'inline-flex',
-              alignItems: 'baseline',
-              gap: '4px',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
               border: '1px solid ' + toneBorder,
               background: toneBg,
-              color: toneColor,
-              borderRadius: '999px',
-              padding: '1px 8px',
-              fontSize: '12px',
-              lineHeight: 1.6,
+              color: T.ink,
+              borderRadius: '10px',
+              padding: '7px 10px',
+              fontSize: '12.5px',
+              lineHeight: 1.5,
               fontVariantNumeric: 'tabular-nums',
               whiteSpace: 'nowrap',
             },
           },
-            h('span', null, s.type),
-            h('b', { style: { fontWeight: 600 } }, s.correct + '/' + s.total + ' · ' + s.pct + '%')
+            h('span', { style: { color: T.muted, fontWeight: 600 } }, s.type),
+            h('b', { style: { fontWeight: 700, color: T.ink } }, s.correct + '/' + s.total + ' · ' + s.pct + '%')
           );
         })
       ) : null;
@@ -1413,33 +1522,83 @@ window.__ModuleLoader__.load({
         style: CARD_STYLE,
       },
         h('header', {
-          style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '10px' },
+          style: { display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '12px' },
         },
-          h('h2', {
-            style: { margin: 0, fontSize: '15px', fontWeight: 600, lineHeight: 1.5, color: T.ink, minWidth: 0, overflowWrap: 'anywhere' },
-          }, sheet.title),
-          h('span', {
-            style: { marginLeft: 'auto', fontSize: '12.5px', color: T.muted, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
-          }, graded
-            ? '正确 ' + correctCount + ' / ' + total + ' · ' + correctPct + '%'
-            : '已答 ' + answeredCount + ' / ' + total),
-          typeof onCollapse === 'function' ? h('button', {
-            type: 'button',
-            title: '收起答题面板，题目仍保留在对话记录中',
-            onClick: onCollapse,
-            style: ghostButtonStyle({ fontSize: '12px', padding: '2px 8px', color: T.muted }),
-          }, '收起') : null
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h('span', {
+              style: {
+                display: 'inline-flex',
+                alignItems: 'center',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                lineHeight: 1.6,
+                letterSpacing: '.08em',
+                color: T.brand,
+                background: T.brandBg,
+                border: '1px solid ' + T.brandBorder,
+                borderRadius: '999px',
+                padding: '1px 9px',
+                whiteSpace: 'nowrap',
+              },
+            }, '随堂点答'),
+            h('span', { style: { fontSize: '12px', color: T.muted, fontWeight: 500 } }, graded ? '批改结果' : '互动练习'),
+            typeof onCollapse === 'function' ? h('button', {
+              type: 'button',
+              title: '收起答题面板，题目仍保留在对话记录中',
+              onClick: onCollapse,
+              style: ghostButtonStyle({ marginLeft: 'auto', fontSize: '12px', padding: '3px 10px', minHeight: '28px', color: T.muted }),
+            }, '收起') : null
+          ),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+            h('h2', {
+              style: { margin: 0, fontSize: '17px', fontWeight: 700, lineHeight: 1.45, color: T.ink, minWidth: 0, overflowWrap: 'anywhere', flex: '1 1 200px' },
+            }, sheet.title),
+            h('span', {
+              style: {
+                flex: 'none',
+                fontSize: '12.5px',
+                fontWeight: 600,
+                color: T.ink,
+                background: T.soft,
+                border: '1px solid ' + T.line,
+                borderRadius: '999px',
+                padding: '3px 11px',
+                fontVariantNumeric: 'tabular-nums',
+                whiteSpace: 'nowrap',
+              },
+            }, graded
+              ? '正确 ' + correctCount + ' / ' + total + ' · ' + correctPct + '%'
+              : '已答 ' + answeredCount + ' / ' + total)
+          )
         ),
         statsRow,
         mapMode ? null : h('p', {
-          style: { margin: '-2px 0 12px', fontSize: '12.5px', color: T.muted, lineHeight: 1.5 },
+          style: { margin: '0 0 12px', fontSize: '13px', color: T.muted, lineHeight: 1.65 },
         }, guide),
         !mapMode && sheet.passage ? h('div', {
-          style: { whiteSpace: 'pre-wrap', margin: '0 0 16px', borderLeft: '3px solid ' + T.line, paddingLeft: '12px', color: T.ink },
+          style: {
+            whiteSpace: 'pre-wrap',
+            margin: '0 0 14px',
+            border: '1px solid ' + T.line,
+            borderLeft: '3px solid ' + T.brand,
+            borderRadius: '10px',
+            padding: '10px 12px',
+            background: T.cardAlt,
+            color: T.ink,
+            lineHeight: 1.75,
+          },
         }, sheet.passage) : null,
         mapMode ? mapSection : h('div', null, visibleIdx.map(renderQuestion), nav),
         h('footer', {
-          style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginTop: '14px' },
+          style: {
+            display: 'flex',
+            gap: '8px',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            marginTop: '14px',
+            paddingTop: '12px',
+            borderTop: '1px solid ' + T.line,
+          },
         },
           h('button', {
             type: 'button',
@@ -1459,8 +1618,10 @@ window.__ModuleLoader__.load({
               color: T.primaryInk,
               background: T.primaryBg,
               border: 0,
-              borderRadius: '8px',
-              padding: '5px 12px',
+              borderRadius: '10px',
+              padding: '7px 14px',
+              minHeight: '34px',
+              boxSizing: 'border-box',
               opacity: fillDisabled ? 0.45 : 1,
               cursor: fillDisabled ? 'default' : 'pointer',
               whiteSpace: 'nowrap',
