@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
       ? reactMod
       : (reactMod && reactMod.default) || reactMod;
     const h = React.createElement;
-    const { useState, useMemo, useEffect } = React;
+    const { useState, useMemo, useEffect, useRef } = React;
 
     const TYPES = new Set(['单选', '多选', '判断', '填空']);
     const TYPE_ORDER = ['单选', '多选', '判断', '填空'];
@@ -696,9 +696,25 @@ window.__ModuleLoader__.load({
       const [page, setPage] = useState(0);
       const [openIdx, setOpenIdx] = useState(null);
       const [mapMode, setMapMode] = useState(false);
+      const [statCursor, setStatCursor] = useState({});
+      const [focusState, setFocusState] = useState(null);
       const [inserted, setInserted] = useState('');
       const [busy, setBusy] = useState(false);
       const [statusNote, setStatusNote] = useState('');
+      const cardRef = useRef(null);
+
+      // 跳转（尤其是点击题型正确率卡片）后把目标题目滚入视野并短暂高亮。
+      useEffect(() => {
+        if (!focusState || !cardRef.current) return;
+        const root = cardRef.current;
+        if (typeof root.querySelector !== 'function') return;
+        const target = root.querySelector('[data-quiz-item="' + focusState.idx + '"]');
+        if (target && typeof target.scrollIntoView === 'function') {
+          try {
+            target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+          } catch (_) { /* older engines may reject options */ }
+        }
+      }, [focusState]);
 
       const canDraft = !graded && !!(inputActions && typeof inputActions.setDraft === 'function');
       const gradeByNumber = new Map();
@@ -820,6 +836,7 @@ window.__ModuleLoader__.load({
           }).length;
           typeStats.push({
             type,
+            indices,
             total: indices.length,
             correct,
             pct: Math.round((correct / indices.length) * 100),
@@ -882,8 +899,22 @@ window.__ModuleLoader__.load({
       function jumpTo(idx) {
         setMapMode(false);
         setPage(Math.floor(idx / pageSize));
-        setOpenIdx(idx);
+        setOpenIdx(graded ? null : idx);
+        setFocusState((prev) => ({ idx, tick: (prev ? prev.tick : 0) + 1 }));
         setStatusNote('');
+      }
+
+      /** 同一题型的小格子每次点击都会依次跳到下一题，最后一题之后回到第一题。 */
+      function nextStatTarget(stat) {
+        const last = statCursor[stat.type];
+        const pos = stat.indices.indexOf(last);
+        return stat.indices[(pos + 1) % stat.indices.length];
+      }
+
+      function jumpStat(stat) {
+        const target = nextStatTarget(stat);
+        setStatCursor((prev) => Object.assign({}, prev, { [stat.type]: target }));
+        jumpTo(target);
       }
 
       function handleFill() {
@@ -1370,17 +1401,23 @@ window.__ModuleLoader__.load({
           h('b', { style: { fontWeight: 600 } }, info.correctNorm.some(Boolean) ? fillDisplay(info.correctParts) : '未提供')
         ) : null;
 
+        const isFocused = !!(focusState && focusState.idx === idx);
         return h('section', {
           key: idx,
           'data-quiz-item': idx,
+          'data-quiz-focused': isFocused ? '1' : undefined,
           'aria-label': '第' + q.number + '题，' + q.type,
           style: {
             marginBottom: '10px',
+            // scrollIntoView 时给上下方固定栏留出空间，避免跳到的题目被输入框/任务条遮住。
+            scrollMarginTop: '16px',
+            scrollMarginBottom: '170px',
             minWidth: 0,
             padding: '13px 14px',
             background: T.cardAlt,
-            border: '1px solid ' + T.line,
+            border: (isFocused ? '1.5px' : '1px') + ' solid ' + (isFocused ? T.brandBorder : T.line),
             borderRadius: '12px',
+            boxShadow: isFocused ? '0 0 0 3px ' + T.brandBg : 'none',
           },
         }, stemEl, fillAnswerLine, tray, choices);
       }
@@ -1485,36 +1522,71 @@ window.__ModuleLoader__.load({
       },
         h('div', {
           style: { gridColumn: '1 / -1', fontSize: '12px', fontWeight: 600, color: T.muted, marginBottom: '-1px' },
-        }, '分题型正确率'),
+        }, '分题型正确率 · 点击跳转'),
         typeStats.map((s) => {
           const toneBg = s.pct === 100 ? T.successBg : s.pct === 0 ? T.dangerBg : T.soft;
           const toneBorder = s.pct === 100 ? T.success : s.pct === 0 ? T.danger : T.line;
-          return h('span', {
+          const target = nextStatTarget(s);
+          const targetNumber = questions[target].number;
+          const targetHint = s.indices.length > 1
+            ? '点击跳转到第 ' + targetNumber + ' 题；再次点击切换到下一道' + s.type + '题'
+            : '点击跳转到第 ' + targetNumber + ' 题';
+          return h('button', {
             key: s.type,
+            type: 'button',
             'data-quiz-stat': s.type,
+            'data-quiz-stat-target': String(targetNumber),
+            'aria-label': s.type + '题，正确 ' + s.correct + ' / ' + s.total + '，' + s.pct + '%。' + targetHint,
+            title: targetHint,
+            onClick: () => jumpStat(s),
             style: {
-              display: 'inline-flex',
+              display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: '8px',
+              width: '100%',
+              boxSizing: 'border-box',
               border: '1px solid ' + toneBorder,
               background: toneBg,
               color: T.ink,
               borderRadius: '10px',
               padding: '7px 10px',
+              font: 'inherit',
               fontSize: '12.5px',
               lineHeight: 1.5,
               fontVariantNumeric: 'tabular-nums',
-              whiteSpace: 'nowrap',
+              textAlign: 'left',
+              cursor: 'pointer',
+              transition: 'border-color 120ms ease, box-shadow 120ms ease',
             },
           },
-            h('span', { style: { color: T.muted, fontWeight: 600 } }, s.type),
-            h('b', { style: { fontWeight: 700, color: T.ink } }, s.correct + '/' + s.total + ' · ' + s.pct + '%')
+            h('span', { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0, width: '100%' } },
+              h('span', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+                h('span', { style: { color: T.muted, fontWeight: 600, whiteSpace: 'nowrap' } }, s.type),
+                h('span', {
+                  style: {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '2px',
+                    color: T.ink,
+                    fontSize: '11.5px',
+                    fontWeight: 600,
+                    background: T.card,
+                    border: '1px solid ' + T.line,
+                    borderRadius: '999px',
+                    padding: '0 6px',
+                    whiteSpace: 'nowrap',
+                  },
+                }, '第' + targetNumber + '题', h('span', { 'aria-hidden': 'true', style: { color: T.muted, marginLeft: '1px' } }, '›'))
+              ),
+              h('b', { style: { fontWeight: 700, color: T.ink, whiteSpace: 'nowrap' } }, s.correct + '/' + s.total + ' · ' + s.pct + '%')
+            )
           );
         })
       ) : null;
 
       return h('div', {
+        ref: cardRef,
         className: 'dsh-quiz-draft',
         'data-quiz-draft': '1',
         role: 'region',
