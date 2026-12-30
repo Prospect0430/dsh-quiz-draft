@@ -27,6 +27,9 @@ window.__ModuleLoader__.load({
       primaryBg: 'var(--dsw-alias-button-primary-fill, #0f6b57)',
       primaryInk: 'var(--dsw-alias-label-primary-foreground, #ffffff)',
       danger: 'var(--dsw-alias-status-danger, #b42318)',
+      dangerBg: 'color-mix(in srgb, var(--dsw-alias-status-danger, #b42318) 14%, transparent)',
+      success: 'var(--dsw-alias-status-success, #15803d)',
+      successBg: 'color-mix(in srgb, var(--dsw-alias-status-success, #15803d) 15%, transparent)',
       selectedBg: 'color-mix(in srgb, var(--dsw-alias-brand-primary, #10634f) 14%, transparent)',
     };
 
@@ -98,8 +101,110 @@ window.__ModuleLoader__.load({
       return null;
     }
 
-    /** 从 Chat 快照中找最近一次成功返回的 show_quiz 工具根调用。 */
-    function findLatestQuizNode(snapshot) {
+    /** 归一化答案用于比较：多选忽略顺序，判断题统一「正确/错误」写法。 */
+    function normalizeAnswerKey(value) {
+      const raw = typeof value === 'string' ? value.trim() : '';
+      if (!raw || raw === '-' || raw === '—' || raw === '－') return '';
+      const upper = raw.toUpperCase();
+      if (['正确', '对', '√', '✓', 'TRUE', 'T'].includes(upper)) return '正确';
+      if (['错误', '错', '×', '✗', 'FALSE', 'F'].includes(upper)) return '错误';
+      if (/^[A-H]+$/.test(upper)) {
+        return Array.from(new Set(upper.split(''))).sort().join('');
+      }
+      if (/^[A-H\s,，、;；/|.．]+$/.test(upper)) {
+        const letters = upper.replace(/[^A-H]/g, '');
+        if (letters) return Array.from(new Set(letters.split(''))).sort().join('');
+      }
+      return upper.replace(/\s+/g, '');
+    }
+
+    function normalizeGrading(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+      if (!Array.isArray(raw.results) || raw.results.length === 0) return null;
+      const results = [];
+      const used = new Set();
+      for (const item of raw.results) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+        const number = Number(item.number);
+        if (!Number.isInteger(number) || number < 1 || used.has(number)) return null;
+        if (typeof item.correctAnswer !== 'string' || !item.correctAnswer.trim()) return null;
+        used.add(number);
+        results.push({
+          number,
+          userAnswer: typeof item.userAnswer === 'string' ? item.userAnswer.trim() : '',
+          correctAnswer: item.correctAnswer.trim(),
+        });
+      }
+      return {
+        title: typeof raw.title === 'string' ? raw.title.trim() : '',
+        results,
+      };
+    }
+
+    function readGrading(block) {
+      if (!block || typeof block !== 'object') return null;
+      const fromMeta = block.meta && typeof block.meta === 'object' ? normalizeGrading(block.meta) : null;
+      if (fromMeta) return fromMeta;
+      const rawArgs = block.call && typeof block.call.argsRaw === 'string' ? block.call.argsRaw : '';
+      if (rawArgs.trim()) {
+        try {
+          const parsed = normalizeGrading(JSON.parse(rawArgs));
+          if (parsed) return parsed;
+        } catch (_) { /* ignore */ }
+      }
+      if (block.args && typeof block.args === 'object') {
+        const fromArgs = normalizeGrading(block.args);
+        if (fromArgs) return fromArgs;
+      }
+      return null;
+    }
+
+    /** 按题型把用户答案/正确答案解析成当前题目的选项下标或规范答案。 */
+    function canonicalForQuestion(q, value) {
+      const raw = typeof value === 'string' ? value.trim() : '';
+      if (!raw || raw === '-' || raw === '—' || raw === '－') return '';
+      if (q.type === '判断') {
+        const upper = raw.toUpperCase();
+        if (['正确', '对', '√', '✓', 'TRUE', 'T', 'A', '①'].includes(upper)) return '正确';
+        if (['错误', '错', '×', '✗', 'FALSE', 'F', 'B', '②'].includes(upper)) return '错误';
+      }
+      const upper = raw.toUpperCase();
+      if (/^[A-H]+$/.test(upper)) {
+        const valid = upper.split('').filter((ch) => LETTERS.indexOf(ch) >= 0 && LETTERS.indexOf(ch) < q.options.length);
+        return Array.from(new Set(valid)).sort().join('');
+      }
+      if (/^[A-H\s,，、;；/|.．]+$/.test(upper)) {
+        const letters = upper.replace(/[^A-H]/g, '');
+        const valid = letters.split('').filter((ch) => LETTERS.indexOf(ch) >= 0 && LETTERS.indexOf(ch) < q.options.length);
+        if (valid.length > 0) return Array.from(new Set(valid)).sort().join('');
+      }
+      const byText = q.type === '判断' ? -1 : q.options.findIndex((text) => text.trim() === raw);
+      if (byText >= 0) return LETTERS[byText];
+      return q.type === '判断' ? '' : normalizeAnswerKey(raw);
+    }
+
+    function answerIndicesFor(q, canonical) {
+      if (!canonical) return [];
+      if (q.type === '判断') {
+        if (canonical === '正确') return [0];
+        if (canonical === '错误') return [1];
+        return [];
+      }
+      return canonical
+        .split('')
+        .map((ch) => LETTERS.indexOf(ch))
+        .filter((i) => i >= 0 && i < q.options.length)
+        .sort((a, b) => a - b);
+    }
+
+    function nodeSeq(node) {
+      if (!node) return -1;
+      const root = node.data && node.data.root;
+      if (root && Number.isFinite(root.seq)) return root.seq;
+      return Number.isFinite(node.anchorSeq) ? node.anchorSeq : -1;
+    }
+
+    function findLatestResultNode(snapshot, predicate) {
       if (!snapshot || !snapshot.timeline || !snapshot.locations || !snapshot.nodes) return undefined;
       const turnOrder = snapshot.timeline.turnOrder;
       if (!turnOrder || typeof turnOrder.length !== 'number') return undefined;
@@ -112,11 +217,9 @@ window.__ModuleLoader__.load({
           const node = snapshot.nodes.get(keys[j]);
           if (!node || node.kind !== 'tool-call') continue;
           const root = node.data && node.data.root;
-          if (!root || root.kind !== 'tool-result' || root.name !== 'show_quiz' || root.isError) continue;
-          if (!readSheet(root)) continue;
-          const seq = Number.isFinite(root.seq)
-            ? root.seq
-            : (Number.isFinite(node.anchorSeq) ? node.anchorSeq : -1);
+          if (!root || root.kind !== 'tool-result' || root.isError) continue;
+          if (!predicate(root)) continue;
+          const seq = nodeSeq(node);
           if (seq >= latestSeq) {
             latestSeq = seq;
             latestNode = node;
@@ -124,6 +227,16 @@ window.__ModuleLoader__.load({
         }
       }
       return latestNode;
+    }
+
+    /** 最近一次成功返回、且包含可渲染试卷的 show_quiz 工具根调用。 */
+    function findLatestQuizNode(snapshot) {
+      return findLatestResultNode(snapshot, (root) => root.name === 'show_quiz' && !!readSheet(root));
+    }
+
+    /** 最近一次成功返回、且包含可渲染批改结果的 grade_quiz 工具根调用。 */
+    function findLatestGradeNode(snapshot) {
+      return findLatestResultNode(snapshot, (root) => root.name === 'grade_quiz' && !!readGrading(root));
     }
 
     function turnNumberOfNode(node) {
@@ -239,14 +352,26 @@ window.__ModuleLoader__.load({
       }, extra || {});
     }
 
-    function QuizCard({ sheet, inputActions, onCollapse }) {
+    function QuizCard({ sheet, inputActions, onCollapse, grading }) {
       const questions = sheet.questions;
       const total = questions.length;
       const pageSize = total <= 4 ? total : (total % 3 === 0 ? 3 : 4);
       const pageCount = Math.max(1, Math.ceil(total / pageSize));
       const mixed = new Set(questions.map((q) => q.type)).size > 1;
+      const graded = !!(grading && Array.isArray(grading.results));
 
-      const [answers, setAnswers] = useState({});
+      const [answers, setAnswers] = useState(() => {
+        const initial = {};
+        if (!grading || !Array.isArray(grading.results)) return initial;
+        const byNumber = new Map(grading.results.map((item) => [item.number, item]));
+        questions.forEach((q, idx) => {
+          const item = byNumber.get(q.number);
+          if (!item) return;
+          const chosen = answerIndicesFor(q, canonicalForQuestion(q, item.userAnswer));
+          if (chosen.length > 0) initial[idx] = chosen;
+        });
+        return initial;
+      });
       const [page, setPage] = useState(0);
       const [openIdx, setOpenIdx] = useState(null);
       const [mapMode, setMapMode] = useState(false);
@@ -254,7 +379,23 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false);
       const [statusNote, setStatusNote] = useState('');
 
-      const canDraft = !!(inputActions && typeof inputActions.setDraft === 'function');
+      const canDraft = !graded && !!(inputActions && typeof inputActions.setDraft === 'function');
+      const gradeByNumber = new Map();
+      if (graded) {
+        for (const item of grading.results) gradeByNumber.set(item.number, item);
+      }
+
+      function gradeInfoOf(idx) {
+        if (!graded) return null;
+        const q = questions[idx];
+        const item = gradeByNumber.get(q.number);
+        const userKey = item ? canonicalForQuestion(q, item.userAnswer) : '';
+        const correctKey = item ? canonicalForQuestion(q, item.correctAnswer) : '';
+        const status = !item || !userKey
+          ? 'unanswered'
+          : (correctKey && userKey === correctKey ? 'correct' : 'wrong');
+        return { item, userKey, correctKey, status };
+      }
 
       // 点击卡片外部关闭快捷选项浮层；Esc 同效。
       useEffect(() => {
@@ -297,8 +438,32 @@ window.__ModuleLoader__.load({
       for (let i = 0; i < total; i += 1) {
         if (chosenOf(i).length > 0) answeredCount += 1;
       }
+      let correctCount = 0;
+      const typeStats = [];
+      if (graded) {
+        for (let i = 0; i < total; i += 1) {
+          const info = gradeInfoOf(i);
+          if (info && info.status === 'correct') correctCount += 1;
+        }
+        for (const type of ['单选', '多选', '判断']) {
+          const indices = questions.map((q, idx) => (q.type === type ? idx : -1)).filter((idx) => idx >= 0);
+          if (indices.length === 0) continue;
+          const correct = indices.filter((idx) => {
+            const info = gradeInfoOf(idx);
+            return info && info.status === 'correct';
+          }).length;
+          typeStats.push({
+            type,
+            total: indices.length,
+            correct,
+            pct: Math.round((correct / indices.length) * 100),
+          });
+        }
+      }
+      const correctPct = total > 0 ? Math.round((correctCount / total) * 100) : 0;
 
       function choose(idx, optionIndex) {
+        if (graded) return;
         setOpenIdx((cur) => (cur === null ? null : idx));
         setStatusNote('');
         setAnswers((prev) => {
@@ -337,7 +502,7 @@ window.__ModuleLoader__.load({
       }
 
       function handleFill() {
-        if (busy || !canDraft || answeredCount === 0 || compact === inserted) return;
+        if (graded || busy || !canDraft || answeredCount === 0 || compact === inserted) return;
         setStatusNote('');
         let result;
         try {
@@ -364,21 +529,25 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const guide = mixed
-        ? '点击括号或选项作答，再点一次可取消。'
-        : questions[0].type + '题 · 点击括号或选项作答，再点一次可取消。';
+      const guide = graded
+        ? '批改结果：绿色 ✓ 为正确选项（漏选的正确项同样标绿），红色 ✗ 为错选，其余未选选项保持原样。'
+        : mixed
+          ? '点击括号或选项作答，再点一次可取消。'
+          : questions[0].type + '题 · 点击括号或选项作答，再点一次可取消。';
 
-      const baseStatus = !canDraft
-        ? '当前环境未提供可编辑草稿，已停用填入。作答仅保存在本卡片内，未发送。'
-        : compact === inserted
-          ? '草稿已填入，尚未发送。请检查后自行发送。'
-          : inserted
-            ? '答案已修改，可再次点击「填入输入框」更新草稿（不会自动发送）。'
-            : answeredCount === 0
-              ? '选项只保存在本卡片中，不会自动发送。'
-              : answeredCount === total
-                ? '已全部作答。点击「填入输入框」写入草稿，再由你自行发送。'
-                : '还有 ' + (total - answeredCount) + ' 题未答，空题记为 -。填入后由你自行发送。';
+      const baseStatus = graded
+        ? '已批改：答对 ' + correctCount + ' / ' + total + '（' + correctPct + '%），未答按错误计入，答案已锁定。'
+        : !canDraft
+          ? '当前环境未提供可编辑草稿，已停用填入。作答仅保存在本卡片内，未发送。'
+          : compact === inserted
+            ? '草稿已填入，尚未发送。请检查后自行发送。'
+            : inserted
+              ? '答案已修改，可再次点击「填入输入框」更新草稿（不会自动发送）。'
+              : answeredCount === 0
+                ? '选项只保存在本卡片中，不会自动发送。'
+                : answeredCount === total
+                  ? '已全部作答。点击「填入输入框」写入草稿，再由你自行发送。'
+                  : '还有 ' + (total - answeredCount) + ' 题未答，空题记为 -。填入后由你自行发送。';
       const statusText = statusNote || baseStatus;
 
       const fillDisabled = busy || !canDraft || answeredCount === 0 || compact === inserted;
@@ -389,6 +558,25 @@ window.__ModuleLoader__.load({
         const answer = answerOf(q, idx);
         const chosen = chosenOf(idx);
         const isOpen = openIdx === idx;
+        const info = gradeInfoOf(idx);
+        const gradeWord = info
+          ? (info.status === 'correct' ? '，回答正确' : info.status === 'wrong' ? '，回答错误' : '，未作答')
+          : '';
+        function optionTone(oi) {
+          if (!info || info.status === 'unanswered') return 'neutral';
+          const selected = chosen.includes(oi);
+          const isCorrect = q.type === '判断'
+            ? q.options[oi] === info.correctKey
+            : info.correctKey.includes(LETTERS[oi] || '');
+          if (isCorrect) return 'correct';
+          if (selected) return 'wrong';
+          return 'neutral';
+        }
+        const blankTone = info
+          ? (info.status === 'correct' ? 'correct' : info.status === 'wrong' ? 'wrong' : 'neutral')
+          : 'neutral';
+        const blankColor = blankTone === 'correct' ? T.success : blankTone === 'wrong' ? T.danger : T.brand;
+        const blankBg = blankTone === 'correct' ? T.successBg : blankTone === 'wrong' ? T.dangerBg : T.selectedBg;
 
         // 题干空位：「（ ）」或「()」处插入可点击的答案空白。
         const stem = q.stem;
@@ -408,7 +596,7 @@ window.__ModuleLoader__.load({
           'data-quiz-blank': idx,
           'aria-expanded': isOpen,
           'aria-controls': 'dsh-quiz-tray-' + idx,
-          'aria-label': '第' + q.number + '题，' + q.type + '，' + (answer || '未答') + '，展开或收起选项',
+          'aria-label': '第' + q.number + '题，' + q.type + '，' + (answer || '未答') + gradeWord + '，展开或收起选项',
           title: '点击选择答案',
           style: {
             display: 'inline-flex',
@@ -422,12 +610,12 @@ window.__ModuleLoader__.load({
             font: 'inherit',
             fontWeight: 600,
             fontVariantNumeric: 'tabular-nums',
-            color: T.brand,
-            background: T.selectedBg,
+            color: blankColor,
+            background: blankBg,
             border: 0,
             borderRadius: '6px',
             cursor: 'pointer',
-            boxShadow: isOpen ? 'inset 0 0 0 1.5px ' + T.brand : 'none',
+            boxShadow: isOpen ? 'inset 0 0 0 1.5px ' + blankColor : 'none',
           },
           onClick: () => {
             setOpenIdx(isOpen ? null : idx);
@@ -447,6 +635,20 @@ window.__ModuleLoader__.load({
           '）'
         );
 
+        const statusBadge = info ? h('span', {
+          'data-quiz-status': info.status,
+          style: {
+            display: 'inline-block',
+            fontSize: '12px',
+            fontWeight: 600,
+            marginRight: '6px',
+            padding: '0 6px',
+            borderRadius: '999px',
+            color: info.status === 'correct' ? T.success : info.status === 'wrong' ? T.danger : T.muted,
+            background: info.status === 'correct' ? T.successBg : info.status === 'wrong' ? T.dangerBg : T.soft,
+          },
+        }, info.status === 'correct' ? '✓ 正确' : info.status === 'wrong' ? '✗ 错误' : '未作答') : null;
+
         const stemEl = h('div', {
           style: {
             fontWeight: 600,
@@ -461,6 +663,7 @@ window.__ModuleLoader__.load({
           mixed ? h('span', {
             style: { fontSize: '12px', fontWeight: 400, color: T.muted, marginRight: '6px' },
           }, q.type) : null,
+          statusBadge,
           h('span', null, q.number + '. ' + base),
           blank,
           h('span', null, tail)
@@ -488,25 +691,30 @@ window.__ModuleLoader__.load({
           q.options.map((text, oi) => {
             const selected = chosen.includes(oi);
             const keyText = q.type === '判断' ? text : (LETTERS[oi] || String(oi + 1));
+            const tone = optionTone(oi);
+            const toneColor = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : (selected ? T.brand : T.ink);
+            const toneBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : (selected ? T.selectedBg : 'transparent');
             return h('button', {
               key: oi,
               type: 'button',
-              'aria-label': q.type === '判断' ? text : keyText + '. ' + text,
+              'aria-label': (q.type === '判断' ? text : keyText + '. ' + text) + (tone === 'correct' ? '，正确选项' : tone === 'wrong' ? '，错选' : ''),
               'aria-pressed': selected,
+              'data-quiz-tone': tone,
+              disabled: graded,
               onClick: () => choose(idx, oi),
               style: {
                 minWidth: q.type === '判断' ? 'auto' : '30px',
                 height: '30px',
                 padding: q.type === '判断' ? '0 10px' : '0 6px',
-                border: '1px solid ' + (selected ? T.brand : T.line),
+                border: '1px solid ' + (tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : selected ? T.brand : T.line),
                 borderRadius: '8px',
-                background: selected ? T.selectedBg : 'transparent',
-                color: selected ? T.brand : T.ink,
+                background: toneBg,
+                color: toneColor,
                 font: 'inherit',
                 fontSize: '13px',
-                fontWeight: selected ? 600 : 400,
+                fontWeight: selected || tone !== 'neutral' ? 600 : 400,
                 lineHeight: 1,
-                cursor: 'pointer',
+                cursor: graded ? 'default' : 'pointer',
               },
             }, keyText);
           }),
@@ -532,10 +740,19 @@ window.__ModuleLoader__.load({
           q.options.map((text, oi) => {
             const selected = chosen.includes(oi);
             const keyText = q.type === '判断' ? '' : (LETTERS[oi] || String(oi + 1));
+            const tone = optionTone(oi);
+            const toneColor = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : (selected ? T.brand : T.ink);
+            const toneBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : (selected ? T.selectedBg : 'transparent');
+            const mark = graded
+              ? (tone === 'correct' ? '✓' : tone === 'wrong' ? '✗' : null)
+              : (selected ? '✓' : null);
             return h('button', {
               key: oi,
               type: 'button',
+              'aria-label': (q.type === '判断' ? text : LETTERS[oi] + '. ' + text) + (tone === 'correct' ? '，正确选项' : tone === 'wrong' ? '，错选' : ''),
               'aria-pressed': selected,
+              'data-quiz-tone': tone,
+              disabled: graded,
               onClick: () => choose(idx, oi),
               style: {
                 display: 'flex',
@@ -546,20 +763,21 @@ window.__ModuleLoader__.load({
                 textAlign: 'left',
                 lineHeight: 1.55,
                 padding: '4px 8px 4px 3px',
-                border: 0,
+                border: tone === 'correct' ? '1px solid ' + T.success : tone === 'wrong' ? '1px solid ' + T.danger : (graded ? '1px solid transparent' : 0),
                 borderRadius: '6px',
-                background: selected ? T.selectedBg : 'transparent',
-                color: selected ? T.brand : T.ink,
+                background: toneBg,
+                color: toneColor,
                 font: 'inherit',
                 fontSize: 'inherit',
-                cursor: 'pointer',
+                cursor: graded ? 'default' : 'pointer',
+                opacity: 1,
               },
             },
               q.type !== '判断' ? h('span', {
-                style: { minWidth: '1.15em', flex: 'none', fontVariantNumeric: 'tabular-nums', fontWeight: selected ? 600 : 400 },
+                style: { minWidth: '1.15em', flex: 'none', fontVariantNumeric: 'tabular-nums', fontWeight: selected || tone !== 'neutral' ? 600 : 400 },
               }, keyText + '.') : null,
               h('span', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', minWidth: 0 } }, text),
-              selected ? h('span', { style: { marginLeft: '3px', fontWeight: 600 }, 'aria-hidden': 'true' }, '✓') : null
+              mark ? h('span', { style: { marginLeft: '3px', fontWeight: 600 }, 'aria-hidden': 'true' }, mark) : null
             );
           })
         );
@@ -578,24 +796,35 @@ window.__ModuleLoader__.load({
       for (let i = startIdx; i < endIdx; i += 1) visibleIdx.push(i);
 
       const mapSection = h('section', { 'aria-label': '查看全卷', style: { marginTop: '4px' } },
-        h('h3', { style: { margin: '0 0 8px', fontSize: '13px', fontWeight: 600, color: T.ink } }, '点击题号返回作答'),
+        h('h3', { style: { margin: '0 0 8px', fontSize: '13px', fontWeight: 600, color: T.ink } }, graded ? '点击题号查看对应题目' : '点击题号返回作答'),
         h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', margin: '0 0 10px' } },
           questions.map((q, idx) => {
             const ans = answerOf(q, idx);
+            const info = gradeInfoOf(idx);
+            const tone = info
+              ? (info.status === 'correct' ? 'correct' : info.status === 'wrong' ? 'wrong' : 'neutral')
+              : 'neutral';
+            const gradeWord = info
+              ? (info.status === 'correct' ? '，回答正确' : info.status === 'wrong' ? '，回答错误' : '，未作答')
+              : '';
+            const tileColor = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : T.ink;
+            const tileBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : T.soft;
+            const tileBorder = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : T.line;
             return h('button', {
               key: idx,
               type: 'button',
-              'aria-label': '第' + q.number + '题，' + (ans || '未答') + '，返回修改',
+              'aria-label': '第' + q.number + '题，' + (ans || '未答') + gradeWord + (graded ? '，返回查看' : '，返回修改'),
+              'data-quiz-map-tone': tone,
               onClick: () => jumpTo(idx),
               style: {
                 display: 'inline-flex',
                 alignItems: 'baseline',
                 gap: '4px',
-                border: '1px solid ' + T.line,
-                background: T.soft,
+                border: '1px solid ' + tileBorder,
+                background: tileBg,
                 borderRadius: '8px',
                 padding: '4px 8px',
-                color: T.ink,
+                color: tileColor,
                 font: 'inherit',
                 fontSize: '13px',
                 lineHeight: 1.5,
@@ -604,12 +833,15 @@ window.__ModuleLoader__.load({
             },
               h('span', null, q.number + '.'),
               h('b', {
-                style: { fontWeight: ans ? 600 : 400, color: ans ? T.brand : T.muted },
+                style: {
+                  fontWeight: ans || tone !== 'neutral' ? 600 : 400,
+                  color: tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : (ans ? T.brand : T.muted),
+                },
               }, ans || '未答')
             );
           })
         ),
-        h('p', { style: { margin: '0 0 4px', fontSize: '12.5px', color: T.muted } }, '输入框预览'),
+        h('p', { style: { margin: '0 0 4px', fontSize: '12.5px', color: T.muted } }, graded ? '作答预览' : '输入框预览'),
         h('div', {
           style: {
             padding: '10px',
@@ -645,6 +877,40 @@ window.__ModuleLoader__.load({
         }, '下一页')
       ) : null;
 
+      const statsRow = graded ? h('div', {
+        role: 'group',
+        'aria-label': '分题型正确率',
+        style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap', margin: '-2px 0 12px' },
+      },
+        h('span', { style: { fontSize: '12px', color: T.muted, marginRight: '2px' } }, '分题型正确率'),
+        typeStats.map((s) => {
+          const toneColor = s.pct === 100 ? T.success : s.pct === 0 ? T.danger : T.ink;
+          const toneBg = s.pct === 100 ? T.successBg : s.pct === 0 ? T.dangerBg : T.soft;
+          const toneBorder = s.pct === 100 ? T.success : s.pct === 0 ? T.danger : T.line;
+          return h('span', {
+            key: s.type,
+            'data-quiz-stat': s.type,
+            style: {
+              display: 'inline-flex',
+              alignItems: 'baseline',
+              gap: '4px',
+              border: '1px solid ' + toneBorder,
+              background: toneBg,
+              color: toneColor,
+              borderRadius: '999px',
+              padding: '1px 8px',
+              fontSize: '12px',
+              lineHeight: 1.6,
+              fontVariantNumeric: 'tabular-nums',
+              whiteSpace: 'nowrap',
+            },
+          },
+            h('span', null, s.type),
+            h('b', { style: { fontWeight: 600 } }, s.correct + '/' + s.total + ' · ' + s.pct + '%')
+          );
+        })
+      ) : null;
+
       return h('div', {
         className: 'dsh-quiz-draft',
         'data-quiz-draft': '1',
@@ -660,7 +926,9 @@ window.__ModuleLoader__.load({
           }, sheet.title),
           h('span', {
             style: { marginLeft: 'auto', fontSize: '12.5px', color: T.muted, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
-          }, '已答 ' + answeredCount + ' / ' + total),
+          }, graded
+            ? '正确 ' + correctCount + ' / ' + total + ' · ' + correctPct + '%'
+            : '已答 ' + answeredCount + ' / ' + total),
           typeof onCollapse === 'function' ? h('button', {
             type: 'button',
             title: '收起答题面板，题目仍保留在对话记录中',
@@ -668,6 +936,7 @@ window.__ModuleLoader__.load({
             style: ghostButtonStyle({ fontSize: '12px', padding: '2px 8px', color: T.muted }),
           }, '收起') : null
         ),
+        statsRow,
         mapMode ? null : h('p', {
           style: { margin: '-2px 0 12px', fontSize: '12.5px', color: T.muted, lineHeight: 1.5 },
         }, guide),
@@ -684,7 +953,7 @@ window.__ModuleLoader__.load({
             onClick: toggleMap,
             style: ghostButtonStyle({ opacity: busy ? 0.5 : 1, cursor: busy ? 'default' : 'pointer' }),
           }, mapMode ? '返回做题' : '查看全卷'),
-          h('button', {
+          graded ? null : h('button', {
             type: 'button',
             disabled: fillDisabled,
             onClick: handleFill,
@@ -791,18 +1060,93 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function GradeView(props) {
+      const { block, phase } = props || {};
+      const grade = useMemo(() => (block ? readGrading(block) : null), [block]);
+
+      if (phase !== 'result') {
+        return h('div', {
+          style: Object.assign({}, CARD_STYLE, {
+            padding: '10px 12px',
+            color: T.muted,
+            fontSize: '13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+          }),
+        },
+          h('span', {
+            style: { display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: T.brand, flex: 'none' },
+            'aria-hidden': 'true',
+          }),
+          '正在批改随堂点答…'
+        );
+      }
+
+      if (block && block.isError) {
+        return h('div', {
+          role: 'alert',
+          style: Object.assign({}, CARD_STYLE, { borderColor: T.danger }),
+        },
+          h('div', { style: { fontWeight: 600, color: T.danger, marginBottom: '4px' } }, '随堂点答未能完成批改'),
+          errorTextOf(block) ? h('div', { style: { whiteSpace: 'pre-wrap', fontSize: '13px' } }, errorTextOf(block)) : null,
+          h('div', { style: { marginTop: '6px', fontSize: '12.5px', color: T.muted } }, '请按工具提示修正题号或答案后重试。')
+        );
+      }
+
+      if (!grade) {
+        return h('div', {
+          style: Object.assign({}, CARD_STYLE, { padding: '10px 12px' }),
+        },
+          h('div', { style: { fontWeight: 600, marginBottom: '4px' } }, '批改数据不完整'),
+          h('div', { style: { fontSize: '12.5px', color: T.muted } }, '请重新调用 grade_quiz 提交批改结果。')
+        );
+      }
+
+      return h('div', {
+        className: 'dsh-quiz-draft-grade-anchor',
+        'data-quiz-draft-grade-anchor': '1',
+        style: Object.assign({}, CARD_STYLE, {
+          padding: '9px 12px',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          flexWrap: 'wrap',
+          maxHeight: 'none',
+          overflow: 'visible',
+        }),
+      },
+        h('span', {
+          style: { fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' },
+        }, grade.title ? '随堂点答批改：' + grade.title : '随堂点答批改完成'),
+        h('span', {
+          style: { fontSize: '12.5px', color: T.muted, minWidth: 0 },
+        }, '共 ' + grade.results.length + ' 题 · 着色与分题型正确率已同步到答题卡片。'),
+      );
+    }
+
     /**
-     * 对话内答题卡片：注册在 conversation.chat.turnTail，
-     * 跟随持有最近一次 show_quiz 结果的那条助手回复显示。
+     * 对话内答题卡片：注册在 conversation.chat.turnTail。
+     * 未批改时跟随最近一次 show_quiz 所在回复；批改后切到最近一次 grade_quiz 所在回复，
+     * 使用原试卷和批改数据渲染只读着色卡。
      */
     function QuizTail(props) {
       const { turn, sessionId, inputActions, useChat } = props || {};
       const entry = useQuizPanel(sessionId);
-      const node = useChat ? useChat(findLatestQuizNode) : undefined;
-      const root = node && node.data ? node.data.root : undefined;
-      const sheet = useMemo(() => (root ? readSheet(root) : null), [root]);
-      const key = String((root && (root.callId || root.seq)) || 'quiz');
-      const nodeTurn = turnNumberOfNode(node);
+      const quizNode = useChat ? useChat(findLatestQuizNode) : undefined;
+      const gradeNode = useChat ? useChat(findLatestGradeNode) : undefined;
+      const quizRoot = quizNode && quizNode.data ? quizNode.data.root : undefined;
+      const gradeRoot = gradeNode && gradeNode.data ? gradeNode.data.root : undefined;
+      const sheet = useMemo(() => (quizRoot ? readSheet(quizRoot) : null), [quizRoot]);
+      const grade = useMemo(() => (gradeRoot ? readGrading(gradeRoot) : null), [gradeRoot]);
+      const gradeMatches = !!(sheet && grade
+        && (!grade.title || grade.title === sheet.title)
+        && nodeSeq(gradeNode) >= nodeSeq(quizNode));
+      const activeNode = gradeMatches ? gradeNode : quizNode;
+      const activeRoot = gradeMatches ? gradeRoot : quizRoot;
+      const grading = gradeMatches ? grade : null;
+      const key = String((activeRoot && (activeRoot.callId || activeRoot.seq)) || 'quiz');
+      const nodeTurn = turnNumberOfNode(activeNode);
       const currentTurn = turn && typeof turn === 'object' ? turn.turn : undefined;
       const ready = !!sheet && nodeTurn !== undefined && nodeTurn === currentTurn;
 
@@ -868,6 +1212,7 @@ window.__ModuleLoader__.load({
         sheet,
         inputActions: actions,
         onCollapse: () => hideQuiz(sid, key),
+        grading,
       })));
     }
 
@@ -884,6 +1229,14 @@ window.__ModuleLoader__.load({
           label: '随堂点答',
         },
         QuizView
+      ));
+      slots.inject('tool.call.toolview', () => slots.register(
+        {
+          name: 'tool.call.toolview',
+          key: 'grade_quiz',
+          label: '随堂点答批改',
+        },
+        GradeView
       ));
       slots.inject('conversation.chat.turnTail', () => slots.register(
         {

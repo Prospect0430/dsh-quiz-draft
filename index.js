@@ -107,6 +107,88 @@ export function normalizeQuiz(input) {
   return sheet;
 }
 
+const MAX_ANSWER_LENGTH = 200;
+const MAX_GRADE_RESULTS = 100;
+
+/**
+ * 把用户答案/正确答案归一化，便于比较。
+ * 单选、多选：只保留 A–H 字母并转大写、去重、按字母排序（AC 与 CA 等价）。
+ * 判断：把「对/错/√/×/true/false」等常见写法统一为「正确」「错误」。
+ * 空字符串、-、—、－ 表示未作答。
+ */
+export function normalizeAnswerKey(value) {
+  const raw = cleanText(value);
+  if (!raw || raw === '-' || raw === '—' || raw === '－') return '';
+  const upper = raw.toUpperCase();
+  if (['正确', '对', '√', '✓', 'TRUE', 'T'].includes(upper)) return '正确';
+  if (['错误', '错', '×', '✗', 'FALSE', 'F'].includes(upper)) return '错误';
+  if (/^[A-H]+$/.test(upper)) {
+    return Array.from(new Set(upper.split(''))).sort().join('');
+  }
+  if (/^[A-H\s,，、;；/|.．]+$/.test(upper)) {
+    const letters = upper.replace(/[^A-H]/g, '');
+    if (letters) return Array.from(new Set(letters.split(''))).sort().join('');
+  }
+  return upper.replace(/\s+/g, '');
+}
+
+/**
+ * 校验并规范化助手的批改结果。
+ * 只包含用户实际作答和正确选项，不生成/泄露答案给未作答者；由助手完成判断后回传。
+ */
+export function normalizeGrade(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('批改数据无效：需要一个包含 title 与 results 的对象');
+  }
+  const title = cleanText(input.title);
+  if (!title) throw new Error('批改数据缺少试卷标题（title）');
+  if (title.length > 200) throw new Error('试卷标题过长（最多 200 个字符）');
+
+  const rawResults = input.results;
+  if (!Array.isArray(rawResults) || rawResults.length === 0) {
+    throw new Error('至少需要 1 条批改结果（results 不能为空）');
+  }
+  if (rawResults.length > MAX_GRADE_RESULTS) {
+    throw new Error('一次最多提交 ' + MAX_GRADE_RESULTS + ' 条批改结果');
+  }
+
+  const usedNumbers = new Set();
+  const results = rawResults.map((raw, index) => {
+    const ordinal = index + 1;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('第 ' + ordinal + ' 条批改结果格式无效');
+    }
+    const number = Number(raw.number);
+    if (!Number.isInteger(number) || number < 1 || number > 10000) {
+      throw new Error('第 ' + ordinal + ' 条批改结果的题号（number）必须是 1–10000 的正整数');
+    }
+    if (usedNumbers.has(number)) {
+      throw new Error('批改结果中的题号 ' + number + ' 重复');
+    }
+    usedNumbers.add(number);
+
+    const correctAnswer = typeof raw.correctAnswer === 'string' ? raw.correctAnswer.trim() : '';
+    if (!correctAnswer) throw new Error('第 ' + number + ' 题缺少正确答案（correctAnswer）');
+    if (correctAnswer.length > MAX_ANSWER_LENGTH) {
+      throw new Error('第 ' + number + ' 题的正确答案过长（最多 ' + MAX_ANSWER_LENGTH + ' 个字符）');
+    }
+    const userAnswer = raw.userAnswer === undefined || raw.userAnswer === null
+      ? ''
+      : (typeof raw.userAnswer === 'string' ? raw.userAnswer.trim() : String(raw.userAnswer).trim());
+    if (userAnswer.length > MAX_ANSWER_LENGTH) {
+      throw new Error('第 ' + number + ' 题的用户答案过长（最多 ' + MAX_ANSWER_LENGTH + ' 个字符）');
+    }
+
+    const correctKey = normalizeAnswerKey(correctAnswer);
+    if (!correctKey) throw new Error('第 ' + number + ' 题的正确答案无效');
+    const userKey = normalizeAnswerKey(userAnswer);
+    const status = userKey === '' ? 'unanswered' : (userKey === correctKey ? 'correct' : 'wrong');
+    return { number, userAnswer, correctAnswer, status };
+  });
+
+  return { title, results };
+}
+
 const parameters = {
   type: 'object',
   properties: {
@@ -182,7 +264,7 @@ const output = {
     return [
       {
         type: 'text',
-        text: '已生成随堂点答' + label + '，共 ' + count + ' 题。答题卡片已显示给用户：请等待用户在卡片中作答后点击「填入输入框」并自行发送答案，再根据用户发送的作答内容批改和讲解，不要替用户作答或自动提交。',
+        text: '已生成随堂点答' + label + '，共 ' + count + ' 题。答题卡片已显示给用户：请等待用户在卡片中作答后点击「填入输入框」并自行发送答案，再根据用户发送的作答内容批改和讲解，不要替用户作答或自动提交。批改后请调用 grade_quiz，逐题传回用户实际作答（userAnswer）与正确答案（correctAnswer），以便答题卡片着色并显示分题型正确率；未作答的题也要列入，userAnswer 用 - 表示。',
       },
     ];
   },
@@ -208,6 +290,96 @@ export function apply(ctx) {
     output,
     async execute(args) {
       return normalizeQuiz(args);
+    },
+    isConcurrencySafe() {
+      return true;
+    },
+  });
+
+  const gradeParameters = {
+    type: 'object',
+    properties: {
+      title: {
+        type: 'string',
+        description: '试卷标题，必须与 show_quiz 生成的原试卷标题一致。',
+      },
+      results: {
+        type: 'array',
+        description: '逐题批改结果，应覆盖原试卷的全部题号（未作答的题也要列出）。',
+        items: {
+          type: 'object',
+          properties: {
+            number: { type: 'integer', description: '原试卷的题号。' },
+            userAnswer: {
+              type: 'string',
+              description: '用户实际发送的该题作答：单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」；未作答写 - 或留空。',
+            },
+            correctAnswer: {
+              type: 'string',
+              description: '该题的正确答案，格式同 userAnswer：单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」。',
+            },
+          },
+          required: ['number', 'userAnswer', 'correctAnswer'],
+        },
+      },
+    },
+    required: ['title', 'results'],
+  };
+
+  const gradeOutput = {
+    schema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        results: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              number: { type: 'integer' },
+              userAnswer: { type: 'string' },
+              correctAnswer: { type: 'string' },
+              status: { type: 'string', enum: ['correct', 'wrong', 'unanswered'] },
+            },
+            required: ['number', 'userAnswer', 'correctAnswer', 'status'],
+          },
+        },
+      },
+      required: ['title', 'results'],
+    },
+    render(_args, value) {
+      const grade = value;
+      const total = grade.results.length;
+      let correct = 0;
+      let wrong = 0;
+      let unanswered = 0;
+      for (const item of grade.results) {
+        if (item.status === 'correct') correct += 1;
+        else if (item.status === 'wrong') wrong += 1;
+        else unanswered += 1;
+      }
+      return [
+        {
+          type: 'text',
+          text: '已记录《' + grade.title + '》的批改结果：共 ' + total + ' 题，答对 ' + correct + ' 题，答错 ' + wrong + ' 题，未答 ' + unanswered + ' 题。答题卡片已切换为批改视图：正确选项高亮、错选项标红，并显示分题型正确率。请同时用文字对错题进行讲解。',
+        },
+      ];
+    },
+    presentationMeta(_args, value) {
+      return value;
+    },
+  };
+
+  tools.register({
+    name: 'grade_quiz',
+    description:
+      '用户发送随堂点答的作答后，由助手批改并调用本工具，把逐题批改结果写回答题卡片：正确选项高亮、错选标红，并展示各题型正确率。 ' +
+      '仅在用户已经发送答案后调用；不要替用户作答。title 必须与最近一次 show_quiz 的标题一致。results 必须覆盖原试卷全部题号（未答也列出，userAnswer 用 - 或空）。' +
+      '每个 result 提供 number、userAnswer（用户实际发送的答案）和 correctAnswer（正确答案）；单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」。',
+    parameters: gradeParameters,
+    output: gradeOutput,
+    async execute(args) {
+      return normalizeGrade(args);
     },
     isConcurrencySafe() {
       return true;
