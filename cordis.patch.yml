@@ -1,0 +1,5 @@
+# dsh-quiz-draft bundle patch: host plugin (show_quiz) + native quiz card.
+# name 必须是实际包名 dsh-quiz-draft，cordis 按 name import 包。
+- insert:
+    - id: quiz-draft
+      name: dsh-quiz-draft

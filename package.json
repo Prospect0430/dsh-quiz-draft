@@ -1,0 +1,51 @@
+{
+  "name": "dsh-quiz-draft",
+  "version": "1.0.4",
+  "description": "随堂点答：调用工具即在助手回复末尾生成对话内可交互试卷卡片（单选、多选、判断、翻页、查看全卷、收起与恢复），随消息滚动，作答后一键填入输入框草稿，由用户自行发送再批改。",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "client.js",
+    "cordis.patch.yml",
+    "index.js",
+    "locale/",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ],
+      "platform": "web"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh-quiz-draft",
+    "deepseek-harness",
+    "quiz",
+    "随堂点答"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Prospect0430/dsh-quiz-draft.git"
+  },
+  "homepage": "https://github.com/Prospect0430/dsh-quiz-draft#readme",
+  "bugs": {
+    "url": "https://github.com/Prospect0430/dsh-quiz-draft/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

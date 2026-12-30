@@ -1,0 +1,904 @@
+// dsh-quiz-draft · Client side
+// 原生答题卡片：tool.call.toolview（key = show_quiz）只保留轻量状态；
+// 完整答题面板渲染在 conversation.chat.turnTail，作为助手本条回复下方的
+// 对话内卡片，随消息一起滚动，不占输入框上方的常驻空间。
+// 只把作答写进当前输入框草稿，绝不自动发送。
+window.__ModuleLoader__.load({
+  id: 'dsh-quiz-draft',
+  factory(require) {
+    const reactMod = require('react');
+    const React = reactMod && typeof reactMod.createElement === 'function'
+      ? reactMod
+      : (reactMod && reactMod.default) || reactMod;
+    const h = React.createElement;
+    const { useState, useMemo, useEffect } = React;
+
+    const TYPES = new Set(['单选', '多选', '判断']);
+    const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
+    // 与 DSH 设计系统保持一致；变量缺失时退回可读的浅色值。
+    const T = {
+      ink: 'var(--dsw-alias-label-primary, #1f2328)',
+      muted: 'var(--dsw-alias-label-secondary, #6b7280)',
+      card: 'var(--dsw-alias-bg-layer-1, transparent)',
+      soft: 'var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.10))',
+      line: 'var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.28))',
+      brand: 'var(--dsw-alias-brand-primary, #10634f)',
+      primaryBg: 'var(--dsw-alias-button-primary-fill, #0f6b57)',
+      primaryInk: 'var(--dsw-alias-label-primary-foreground, #ffffff)',
+      danger: 'var(--dsw-alias-status-danger, #b42318)',
+      selectedBg: 'color-mix(in srgb, var(--dsw-alias-brand-primary, #10634f) 14%, transparent)',
+    };
+
+    const CARD_STYLE = {
+      boxSizing: 'border-box',
+      width: '100%',
+      maxWidth: '100%',
+      minWidth: 0,
+      color: T.ink,
+      background: T.card,
+      border: '1px solid ' + T.line,
+      borderRadius: '12px',
+      padding: '12px 14px',
+      fontSize: '14px',
+      lineHeight: 1.6,
+      overflowWrap: 'anywhere',
+    };
+
+    /** 客户端兜底规范化（正常情况下拿到的是 Host presentationMeta 的结果）。 */
+    function normalizeSheet(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+      const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+      if (!title || !Array.isArray(raw.questions) || raw.questions.length === 0) return null;
+      const questions = [];
+      const used = new Set();
+      for (let i = 0; i < raw.questions.length; i += 1) {
+        const q = raw.questions[i];
+        if (!q || typeof q !== 'object' || Array.isArray(q)) return null;
+        const type = q.type;
+        if (!TYPES.has(type)) return null;
+        const stem = typeof q.stem === 'string' ? q.stem : '';
+        if (!stem.trim()) return null;
+        let number = Number(q.number);
+        if (!Number.isInteger(number) || number < 1 || used.has(number)) {
+          number = i + 1;
+          while (used.has(number)) number += 1;
+        }
+        used.add(number);
+        let options;
+        if (type === '判断') {
+          options = ['正确', '错误'];
+        } else {
+          if (!Array.isArray(q.options) || q.options.length < 2 || q.options.length > 8) return null;
+          options = q.options.map((o) => (typeof o === 'string' ? o.trim() : ''));
+          if (options.some((o) => !o)) return null;
+        }
+        questions.push({ number, type, stem, options });
+      }
+      const passage = typeof raw.passage === 'string' ? raw.passage.trim() : '';
+      return { title, passage, questions };
+    }
+
+    /** 从结果块读取试卷：优先持久化的 presentationMeta，其次原始参数。 */
+    function readSheet(block) {
+      if (!block || typeof block !== 'object') return null;
+      const fromMeta = block.meta && typeof block.meta === 'object' ? normalizeSheet(block.meta) : null;
+      if (fromMeta) return fromMeta;
+      const rawArgs = block.call && typeof block.call.argsRaw === 'string' ? block.call.argsRaw : '';
+      if (rawArgs.trim()) {
+        try {
+          const parsed = normalizeSheet(JSON.parse(rawArgs));
+          if (parsed) return parsed;
+        } catch (_) { /* ignore */ }
+      }
+      if (block.args && typeof block.args === 'object') {
+        const fromArgs = normalizeSheet(block.args);
+        if (fromArgs) return fromArgs;
+      }
+      return null;
+    }
+
+    /** 从 Chat 快照中找最近一次成功返回的 show_quiz 工具根调用。 */
+    function findLatestQuizNode(snapshot) {
+      if (!snapshot || !snapshot.timeline || !snapshot.locations || !snapshot.nodes) return undefined;
+      const turnOrder = snapshot.timeline.turnOrder;
+      if (!turnOrder || typeof turnOrder.length !== 'number') return undefined;
+      let latestNode;
+      let latestSeq = -Infinity;
+      for (let i = 0; i < turnOrder.length; i += 1) {
+        const keys = snapshot.locations.getTurn(turnOrder[i]);
+        if (!keys) continue;
+        for (let j = 0; j < keys.length; j += 1) {
+          const node = snapshot.nodes.get(keys[j]);
+          if (!node || node.kind !== 'tool-call') continue;
+          const root = node.data && node.data.root;
+          if (!root || root.kind !== 'tool-result' || root.name !== 'show_quiz' || root.isError) continue;
+          if (!readSheet(root)) continue;
+          const seq = Number.isFinite(root.seq)
+            ? root.seq
+            : (Number.isFinite(node.anchorSeq) ? node.anchorSeq : -1);
+          if (seq >= latestSeq) {
+            latestSeq = seq;
+            latestNode = node;
+          }
+        }
+      }
+      return latestNode;
+    }
+
+    function turnNumberOfNode(node) {
+      const loc = node && node.location;
+      if (!loc || (loc.kind !== 'turn' && loc.kind !== 'step')) return undefined;
+      const turn = loc.turn;
+      return turn && typeof turn === 'object' ? turn.turn : undefined;
+    }
+
+    function errorTextOf(block) {
+      if (!block || !Array.isArray(block.content)) return '';
+      return block.content
+        .filter((c) => c && c.type === 'text' && typeof c.text === 'string' && c.text.trim())
+        .map((c) => c.text.trim())
+        .join('\n');
+    }
+
+    // 当前会话的答题面板 UI 状态（收起/展开、最近一次回填可用的输入动作）。
+    // 试卷数据本身直接从 Chat 快照里的 show_quiz 工具结果恢复，刷新后也能显示。
+    const quizPanels = {
+      entries: new Map(),
+      listeners: new Set(),
+      version: 0,
+    };
+
+    function sessionKey(sessionId) {
+      return typeof sessionId === 'string' && sessionId ? sessionId : '__default__';
+    }
+
+    function notifyPanels() {
+      for (const listener of Array.from(quizPanels.listeners)) {
+        try { listener(); } catch (_) { /* 单个订阅失效不影响其他视图 */ }
+      }
+    }
+
+    function publishQuiz(sessionId, payload, forceShow) {
+      const sid = sessionKey(sessionId);
+      const prev = quizPanels.entries.get(sid);
+      if (prev && prev.key === payload.key) {
+        let next = prev;
+        if (forceShow && prev.hidden) next = Object.assign({}, next, { hidden: false });
+        if (payload.inputActions && payload.inputActions !== prev.inputActions) {
+          next = Object.assign({}, next, { inputActions: payload.inputActions });
+        }
+        if (payload.sheet && payload.sheet !== prev.sheet) {
+          next = Object.assign({}, next, { sheet: payload.sheet });
+        }
+        if (next !== prev) {
+          quizPanels.entries.set(sid, next);
+          notifyPanels();
+        }
+        return;
+      }
+      quizPanels.version += 1;
+      quizPanels.entries.set(sid, {
+        sid,
+        key: payload.key,
+        sheet: payload.sheet,
+        inputActions: payload.inputActions,
+        hidden: false,
+        version: quizPanels.version,
+      });
+      notifyPanels();
+    }
+
+    function hideQuiz(sid, key) {
+      const prev = quizPanels.entries.get(sid);
+      if (!prev || prev.key !== key || prev.hidden) return;
+      quizPanels.entries.set(sid, Object.assign({}, prev, { hidden: true }));
+      notifyPanels();
+    }
+
+    function peekQuizPanel(sessionId) {
+      const sid = sessionKey(sessionId);
+      const own = quizPanels.entries.get(sid);
+      if (own) return own;
+      const fallback = quizPanels.entries.get('__default__');
+      if (fallback) return fallback;
+      if (!sessionId) {
+        let latest = null;
+        for (const entry of quizPanels.entries.values()) {
+          if (!latest || entry.version > latest.version) latest = entry;
+        }
+        return latest;
+      }
+      return null;
+    }
+
+    function useQuizPanel(sessionId) {
+      const sid = sessionKey(sessionId);
+      const [entry, setEntry] = useState(() => peekQuizPanel(sid));
+      useEffect(() => {
+        const sync = () => setEntry(peekQuizPanel(sid));
+        sync();
+        quizPanels.listeners.add(sync);
+        return () => { quizPanels.listeners.delete(sync); };
+      }, [sid]);
+      return entry;
+    }
+
+    function ghostButtonStyle(extra) {
+      return Object.assign({
+        font: 'inherit',
+        fontSize: '13px',
+        lineHeight: 1.5,
+        color: T.ink,
+        background: 'transparent',
+        border: '1px solid ' + T.line,
+        borderRadius: '8px',
+        padding: '4px 10px',
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+      }, extra || {});
+    }
+
+    function QuizCard({ sheet, inputActions, onCollapse }) {
+      const questions = sheet.questions;
+      const total = questions.length;
+      const pageSize = total <= 4 ? total : (total % 3 === 0 ? 3 : 4);
+      const pageCount = Math.max(1, Math.ceil(total / pageSize));
+      const mixed = new Set(questions.map((q) => q.type)).size > 1;
+
+      const [answers, setAnswers] = useState({});
+      const [page, setPage] = useState(0);
+      const [openIdx, setOpenIdx] = useState(null);
+      const [mapMode, setMapMode] = useState(false);
+      const [inserted, setInserted] = useState('');
+      const [busy, setBusy] = useState(false);
+      const [statusNote, setStatusNote] = useState('');
+
+      const canDraft = !!(inputActions && typeof inputActions.setDraft === 'function');
+
+      // 点击卡片外部关闭快捷选项浮层；Esc 同效。
+      useEffect(() => {
+        if (openIdx === null) return undefined;
+        const onPointerDown = (event) => {
+          const target = event.target;
+          if (target && typeof target.closest === 'function') {
+            const item = target.closest('[data-quiz-item]');
+            if (item && item.getAttribute('data-quiz-item') === String(openIdx)) return;
+          }
+          setOpenIdx(null);
+        };
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') setOpenIdx(null);
+        };
+        document.addEventListener('mousedown', onPointerDown, true);
+        document.addEventListener('keydown', onKeyDown, true);
+        return () => {
+          document.removeEventListener('mousedown', onPointerDown, true);
+          document.removeEventListener('keydown', onKeyDown, true);
+        };
+      }, [openIdx]);
+
+      function chosenOf(idx) {
+        const chosen = answers[idx];
+        return Array.isArray(chosen) ? chosen : [];
+      }
+
+      function answerOf(q, idx) {
+        const chosen = chosenOf(idx);
+        if (chosen.length === 0) return '';
+        if (q.type === '判断') return q.options[chosen[0]] || '';
+        return chosen.map((i) => LETTERS[i] || '').join('');
+      }
+
+      const compact = questions
+        .map((q, idx) => q.number + '.' + (answerOf(q, idx) || '-'))
+        .join(' ');
+      let answeredCount = 0;
+      for (let i = 0; i < total; i += 1) {
+        if (chosenOf(i).length > 0) answeredCount += 1;
+      }
+
+      function choose(idx, optionIndex) {
+        setOpenIdx((cur) => (cur === null ? null : idx));
+        setStatusNote('');
+        setAnswers((prev) => {
+          const cur = Array.isArray(prev[idx]) ? prev[idx] : [];
+          const exists = cur.includes(optionIndex);
+          let next;
+          if (questions[idx].type !== '多选') {
+            next = exists ? [] : [optionIndex];
+          } else {
+            next = exists ? cur.filter((i) => i !== optionIndex) : cur.concat(optionIndex).sort((a, b) => a - b);
+          }
+          const copy = Object.assign({}, prev);
+          if (next.length > 0) copy[idx] = next;
+          else delete copy[idx];
+          return copy;
+        });
+      }
+
+      function goPage(next) {
+        const clamped = Math.max(0, Math.min(pageCount - 1, next));
+        setPage(clamped);
+        setOpenIdx(null);
+      }
+
+      function toggleMap() {
+        setOpenIdx(null);
+        setStatusNote('');
+        setMapMode((cur) => !cur);
+      }
+
+      function jumpTo(idx) {
+        setMapMode(false);
+        setPage(Math.floor(idx / pageSize));
+        setOpenIdx(idx);
+        setStatusNote('');
+      }
+
+      function handleFill() {
+        if (busy || !canDraft || answeredCount === 0 || compact === inserted) return;
+        setStatusNote('');
+        let result;
+        try {
+          result = inputActions.setDraft(compact);
+        } catch (err) {
+          setStatusNote('写入输入框失败：' + ((err && err.message) || '未知错误') + '。答案保留在此，未发送。');
+          return;
+        }
+        const finish = () => {
+          try {
+            if (typeof inputActions.persistDraft === 'function') inputActions.persistDraft();
+          } catch (_) { /* 草稿已写入内存；持久化失败不影响本次使用 */ }
+          setBusy(false);
+          setInserted(compact);
+        };
+        if (result && typeof result.then === 'function') {
+          setBusy(true);
+          result.then(finish, (err) => {
+            setBusy(false);
+            setStatusNote('写入输入框失败：' + ((err && err.message) || '未知错误') + '。答案保留在此，未发送。');
+          });
+        } else {
+          finish();
+        }
+      }
+
+      const guide = mixed
+        ? '点击括号或选项作答，再点一次可取消。'
+        : questions[0].type + '题 · 点击括号或选项作答，再点一次可取消。';
+
+      const baseStatus = !canDraft
+        ? '当前环境未提供可编辑草稿，已停用填入。作答仅保存在本卡片内，未发送。'
+        : compact === inserted
+          ? '草稿已填入，尚未发送。请检查后自行发送。'
+          : inserted
+            ? '答案已修改，可再次点击「填入输入框」更新草稿（不会自动发送）。'
+            : answeredCount === 0
+              ? '选项只保存在本卡片中，不会自动发送。'
+              : answeredCount === total
+                ? '已全部作答。点击「填入输入框」写入草稿，再由你自行发送。'
+                : '还有 ' + (total - answeredCount) + ' 题未答，空题记为 -。填入后由你自行发送。';
+      const statusText = statusNote || baseStatus;
+
+      const fillDisabled = busy || !canDraft || answeredCount === 0 || compact === inserted;
+      const fillLabel = busy ? '正在填入…' : (compact === inserted && inserted ? '已填入' : '填入输入框');
+
+      function renderQuestion(idx) {
+        const q = questions[idx];
+        const answer = answerOf(q, idx);
+        const chosen = chosenOf(idx);
+        const isOpen = openIdx === idx;
+
+        // 题干空位：「（ ）」或「()」处插入可点击的答案空白。
+        const stem = q.stem;
+        const slot = stem.match(/（[ 　]*）|\([ 　]*\)/u);
+        let base;
+        let tail;
+        if (slot) {
+          base = stem.slice(0, slot.index);
+          tail = stem.slice(slot.index + slot[0].length);
+        } else {
+          base = stem.replace(/[。！？.?!]$/u, '');
+          tail = stem.slice(base.length) || '。';
+        }
+
+        const blank = h('button', {
+          type: 'button',
+          'data-quiz-blank': idx,
+          'aria-expanded': isOpen,
+          'aria-controls': 'dsh-quiz-tray-' + idx,
+          'aria-label': '第' + q.number + '题，' + q.type + '，' + (answer || '未答') + '，展开或收起选项',
+          title: '点击选择答案',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'baseline',
+            justifyContent: 'center',
+            verticalAlign: 'baseline',
+            padding: '0 2px',
+            margin: '0 2px',
+            lineHeight: 1.8,
+            whiteSpace: 'nowrap',
+            font: 'inherit',
+            fontWeight: 600,
+            fontVariantNumeric: 'tabular-nums',
+            color: T.brand,
+            background: T.selectedBg,
+            border: 0,
+            borderRadius: '6px',
+            cursor: 'pointer',
+            boxShadow: isOpen ? 'inset 0 0 0 1.5px ' + T.brand : 'none',
+          },
+          onClick: () => {
+            setOpenIdx(isOpen ? null : idx);
+            setStatusNote('');
+          },
+        },
+          '（',
+          h('span', {
+            style: {
+              display: 'inline-block',
+              minWidth: '1.25em',
+              textAlign: 'center',
+              letterSpacing: '.04em',
+              borderBottom: answer ? 'none' : '1px dashed currentColor',
+            },
+          }, answer || '\u3000'),
+          '）'
+        );
+
+        const stemEl = h('div', {
+          style: {
+            fontWeight: 600,
+            lineHeight: 1.85,
+            marginBottom: '7px',
+            paddingLeft: '2px',
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+            minWidth: 0,
+          },
+        },
+          mixed ? h('span', {
+            style: { fontSize: '12px', fontWeight: 400, color: T.muted, marginRight: '6px' },
+          }, q.type) : null,
+          h('span', null, q.number + '. ' + base),
+          blank,
+          h('span', null, tail)
+        );
+
+        const tray = isOpen ? h('div', {
+          id: 'dsh-quiz-tray-' + idx,
+          'data-quiz-tray': idx,
+          role: 'group',
+          'aria-label': '第' + q.number + '题' + q.type + '快捷选择',
+          style: {
+            display: 'flex',
+            gap: '5px',
+            width: 'fit-content',
+            maxWidth: '100%',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            border: '1px solid ' + T.line,
+            background: T.card,
+            borderRadius: '13px',
+            padding: '6px',
+            margin: '5px 0 9px',
+          },
+        },
+          q.options.map((text, oi) => {
+            const selected = chosen.includes(oi);
+            const keyText = q.type === '判断' ? text : (LETTERS[oi] || String(oi + 1));
+            return h('button', {
+              key: oi,
+              type: 'button',
+              'aria-label': q.type === '判断' ? text : keyText + '. ' + text,
+              'aria-pressed': selected,
+              onClick: () => choose(idx, oi),
+              style: {
+                minWidth: q.type === '判断' ? 'auto' : '30px',
+                height: '30px',
+                padding: q.type === '判断' ? '0 10px' : '0 6px',
+                border: '1px solid ' + (selected ? T.brand : T.line),
+                borderRadius: '8px',
+                background: selected ? T.selectedBg : 'transparent',
+                color: selected ? T.brand : T.ink,
+                font: 'inherit',
+                fontSize: '13px',
+                fontWeight: selected ? 600 : 400,
+                lineHeight: 1,
+                cursor: 'pointer',
+              },
+            }, keyText);
+          }),
+          h('button', {
+            type: 'button',
+            onClick: () => setOpenIdx(null),
+            style: {
+              height: '30px',
+              padding: '0 10px',
+              border: '1px solid ' + T.line,
+              borderRadius: '8px',
+              background: 'transparent',
+              color: T.muted,
+              font: 'inherit',
+              fontSize: '13px',
+              lineHeight: 1,
+              cursor: 'pointer',
+            },
+          }, '收起')
+        ) : null;
+
+        const choices = h('div', { style: { display: 'grid', gap: '1px', marginTop: '4px' } },
+          q.options.map((text, oi) => {
+            const selected = chosen.includes(oi);
+            const keyText = q.type === '判断' ? '' : (LETTERS[oi] || String(oi + 1));
+            return h('button', {
+              key: oi,
+              type: 'button',
+              'aria-pressed': selected,
+              onClick: () => choose(idx, oi),
+              style: {
+                display: 'flex',
+                gap: '5px',
+                alignItems: 'baseline',
+                width: 'fit-content',
+                maxWidth: '100%',
+                textAlign: 'left',
+                lineHeight: 1.55,
+                padding: '4px 8px 4px 3px',
+                border: 0,
+                borderRadius: '6px',
+                background: selected ? T.selectedBg : 'transparent',
+                color: selected ? T.brand : T.ink,
+                font: 'inherit',
+                fontSize: 'inherit',
+                cursor: 'pointer',
+              },
+            },
+              q.type !== '判断' ? h('span', {
+                style: { minWidth: '1.15em', flex: 'none', fontVariantNumeric: 'tabular-nums', fontWeight: selected ? 600 : 400 },
+              }, keyText + '.') : null,
+              h('span', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', minWidth: 0 } }, text),
+              selected ? h('span', { style: { marginLeft: '3px', fontWeight: 600 }, 'aria-hidden': 'true' }, '✓') : null
+            );
+          })
+        );
+
+        return h('section', {
+          key: idx,
+          'data-quiz-item': idx,
+          'aria-label': '第' + q.number + '题，' + q.type,
+          style: { marginBottom: '14px', minWidth: 0 },
+        }, stemEl, tray, choices);
+      }
+
+      const startIdx = Math.min(page * pageSize, Math.max(0, total - 1));
+      const endIdx = Math.min(startIdx + pageSize, total);
+      const visibleIdx = [];
+      for (let i = startIdx; i < endIdx; i += 1) visibleIdx.push(i);
+
+      const mapSection = h('section', { 'aria-label': '查看全卷', style: { marginTop: '4px' } },
+        h('h3', { style: { margin: '0 0 8px', fontSize: '13px', fontWeight: 600, color: T.ink } }, '点击题号返回作答'),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', margin: '0 0 10px' } },
+          questions.map((q, idx) => {
+            const ans = answerOf(q, idx);
+            return h('button', {
+              key: idx,
+              type: 'button',
+              'aria-label': '第' + q.number + '题，' + (ans || '未答') + '，返回修改',
+              onClick: () => jumpTo(idx),
+              style: {
+                display: 'inline-flex',
+                alignItems: 'baseline',
+                gap: '4px',
+                border: '1px solid ' + T.line,
+                background: T.soft,
+                borderRadius: '8px',
+                padding: '4px 8px',
+                color: T.ink,
+                font: 'inherit',
+                fontSize: '13px',
+                lineHeight: 1.5,
+                cursor: 'pointer',
+              },
+            },
+              h('span', null, q.number + '.'),
+              h('b', {
+                style: { fontWeight: ans ? 600 : 400, color: ans ? T.brand : T.muted },
+              }, ans || '未答')
+            );
+          })
+        ),
+        h('p', { style: { margin: '0 0 4px', fontSize: '12.5px', color: T.muted } }, '输入框预览'),
+        h('div', {
+          style: {
+            padding: '10px',
+            background: T.soft,
+            borderRadius: '9px',
+            fontSize: '13px',
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+            fontVariantNumeric: 'tabular-nums',
+            color: T.ink,
+          },
+        }, compact)
+      );
+
+      const nav = pageCount > 1 ? h('nav', {
+        'aria-label': '试卷翻页',
+        style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', marginTop: '12px', marginBottom: '2px' },
+      },
+        h('button', {
+          type: 'button',
+          disabled: page === 0,
+          onClick: () => goPage(page - 1),
+          style: ghostButtonStyle({ fontSize: '12.5px', padding: '3px 9px', opacity: page === 0 ? 0.45 : 1, cursor: page === 0 ? 'default' : 'pointer' }),
+        }, '上一页'),
+        h('span', {
+          style: { fontSize: '12.5px', color: T.muted, fontVariantNumeric: 'tabular-nums' },
+        }, '第 ' + (page + 1) + ' / ' + pageCount + ' 页'),
+        h('button', {
+          type: 'button',
+          disabled: page === pageCount - 1,
+          onClick: () => goPage(page + 1),
+          style: ghostButtonStyle({ fontSize: '12.5px', padding: '3px 9px', opacity: page === pageCount - 1 ? 0.45 : 1, cursor: page === pageCount - 1 ? 'default' : 'pointer' }),
+        }, '下一页')
+      ) : null;
+
+      return h('div', {
+        className: 'dsh-quiz-draft',
+        'data-quiz-draft': '1',
+        role: 'region',
+        'aria-label': '随堂点答：' + sheet.title,
+        style: CARD_STYLE,
+      },
+        h('header', {
+          style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '10px' },
+        },
+          h('h2', {
+            style: { margin: 0, fontSize: '15px', fontWeight: 600, lineHeight: 1.5, color: T.ink, minWidth: 0, overflowWrap: 'anywhere' },
+          }, sheet.title),
+          h('span', {
+            style: { marginLeft: 'auto', fontSize: '12.5px', color: T.muted, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+          }, '已答 ' + answeredCount + ' / ' + total),
+          typeof onCollapse === 'function' ? h('button', {
+            type: 'button',
+            title: '收起答题面板，题目仍保留在对话记录中',
+            onClick: onCollapse,
+            style: ghostButtonStyle({ fontSize: '12px', padding: '2px 8px', color: T.muted }),
+          }, '收起') : null
+        ),
+        mapMode ? null : h('p', {
+          style: { margin: '-2px 0 12px', fontSize: '12.5px', color: T.muted, lineHeight: 1.5 },
+        }, guide),
+        !mapMode && sheet.passage ? h('div', {
+          style: { whiteSpace: 'pre-wrap', margin: '0 0 16px', borderLeft: '3px solid ' + T.line, paddingLeft: '12px', color: T.ink },
+        }, sheet.passage) : null,
+        mapMode ? mapSection : h('div', null, visibleIdx.map(renderQuestion), nav),
+        h('footer', {
+          style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginTop: '14px' },
+        },
+          h('button', {
+            type: 'button',
+            disabled: busy,
+            onClick: toggleMap,
+            style: ghostButtonStyle({ opacity: busy ? 0.5 : 1, cursor: busy ? 'default' : 'pointer' }),
+          }, mapMode ? '返回做题' : '查看全卷'),
+          h('button', {
+            type: 'button',
+            disabled: fillDisabled,
+            onClick: handleFill,
+            style: {
+              font: 'inherit',
+              fontSize: '13px',
+              fontWeight: 600,
+              lineHeight: 1.5,
+              color: T.primaryInk,
+              background: T.primaryBg,
+              border: 0,
+              borderRadius: '8px',
+              padding: '5px 12px',
+              opacity: fillDisabled ? 0.45 : 1,
+              cursor: fillDisabled ? 'default' : 'pointer',
+              whiteSpace: 'nowrap',
+            },
+          }, fillLabel)
+        ),
+        h('p', {
+          role: 'status',
+          'aria-live': 'polite',
+          style: {
+            margin: '8px 0 0',
+            fontSize: '12.5px',
+            lineHeight: 1.55,
+            color: statusNote ? T.danger : T.muted,
+          },
+        }, statusText)
+      );
+    }
+
+    function QuizView(props) {
+      const { block, phase, inputActions, sessionId } = props || {};
+      const sheet = useMemo(() => (block ? readSheet(block) : null), [block]);
+      const panelKey = String((block && (block.callId || block.seq)) || 'quiz');
+      const ready = phase === 'result' && !!sheet && !(block && block.isError);
+
+      useEffect(() => {
+        if (!ready) return;
+        publishQuiz(sessionId, { key: panelKey, sheet, inputActions });
+      }, [ready, panelKey, sheet, inputActions, sessionId]);
+
+      if (phase !== 'result') {
+        return h('div', {
+          style: Object.assign({}, CARD_STYLE, {
+            padding: '10px 12px',
+            color: T.muted,
+            fontSize: '13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+          }),
+        },
+          h('span', {
+            style: { display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: T.brand, flex: 'none' },
+            'aria-hidden': 'true',
+          }),
+          '正在生成随堂点答试卷…'
+        );
+      }
+
+      if (block && block.isError) {
+        const detail = errorTextOf(block);
+        return h('div', {
+          role: 'alert',
+          style: Object.assign({}, CARD_STYLE, { borderColor: T.danger }),
+        },
+          h('div', { style: { fontWeight: 600, color: T.danger, marginBottom: '4px' } }, '随堂点答未能生成'),
+          detail ? h('div', { style: { whiteSpace: 'pre-wrap', fontSize: '13px' } }, detail) : null,
+          h('div', { style: { marginTop: '6px', fontSize: '12.5px', color: T.muted } }, '请调整题目内容或数量后重试。')
+        );
+      }
+
+      if (!sheet) {
+        return h('div', {
+          style: Object.assign({}, CARD_STYLE, { padding: '10px 12px' }),
+        },
+          h('div', { style: { fontWeight: 600, marginBottom: '4px' } }, '答题卡片数据不完整'),
+          h('div', { style: { fontSize: '12.5px', color: T.muted } }, '请重新调用 show_quiz 生成试卷。')
+        );
+      }
+
+      // 完整答题卡在对话流本条回复的末尾渲染；过程组里仅保留说明。
+      return h('div', {
+        className: 'dsh-quiz-draft-anchor',
+        'data-quiz-draft-anchor': '1',
+        style: Object.assign({}, CARD_STYLE, {
+          padding: '9px 12px',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          flexWrap: 'wrap',
+          maxHeight: 'none',
+          overflow: 'visible',
+        }),
+      },
+        h('span', {
+          style: { fontWeight: 600, minWidth: 0, overflowWrap: 'anywhere' },
+        }, '随堂点答：' + sheet.title),
+        h('span', {
+          style: { fontSize: '12.5px', color: T.muted, minWidth: 0 },
+        }, '共 ' + sheet.questions.length + ' 题 · 答题卡片见本条回复下方。'),
+      );
+    }
+
+    /**
+     * 对话内答题卡片：注册在 conversation.chat.turnTail，
+     * 跟随持有最近一次 show_quiz 结果的那条助手回复显示。
+     */
+    function QuizTail(props) {
+      const { turn, sessionId, inputActions, useChat } = props || {};
+      const entry = useQuizPanel(sessionId);
+      const node = useChat ? useChat(findLatestQuizNode) : undefined;
+      const root = node && node.data ? node.data.root : undefined;
+      const sheet = useMemo(() => (root ? readSheet(root) : null), [root]);
+      const key = String((root && (root.callId || root.seq)) || 'quiz');
+      const nodeTurn = turnNumberOfNode(node);
+      const currentTurn = turn && typeof turn === 'object' ? turn.turn : undefined;
+      const ready = !!sheet && nodeTurn !== undefined && nodeTurn === currentTurn;
+
+      useEffect(() => {
+        if (!ready) return;
+        publishQuiz(sessionId, { key, sheet, inputActions });
+      }, [ready, key, sheet, inputActions, sessionId]);
+
+      if (!ready) return null;
+      const sid = sessionKey(sessionId);
+      const sameEntry = !!(entry && entry.key === key);
+      const hidden = sameEntry && !!entry.hidden;
+      const actions = inputActions || (sameEntry ? entry.inputActions : undefined);
+      return h('div', {
+        className: 'dsh-quiz-draft-inline',
+        'data-quiz-draft-inline': hidden ? 'collapsed' : '1',
+        style: {
+          boxSizing: 'border-box',
+          width: '100%',
+          maxWidth: '100%',
+          minWidth: 0,
+          margin: '10px 0 4px',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'stretch',
+          gap: '6px',
+        },
+      },
+      hidden ? h('button', {
+        type: 'button',
+        'data-quiz-draft-reopen': '1',
+        onClick: () => publishQuiz(sid, {
+          key,
+          sheet,
+          inputActions: actions,
+        }, true),
+        style: {
+          maxWidth: '100%',
+          minWidth: 0,
+          padding: '5px 12px',
+          border: '1px solid ' + T.line,
+          borderRadius: '999px',
+          background: T.soft,
+          color: T.ink,
+          font: 'inherit',
+          fontSize: '12.5px',
+          lineHeight: 1.5,
+          cursor: 'pointer',
+          overflowWrap: 'anywhere',
+          textAlign: 'center',
+        },
+      }, '随堂点答 · ' + sheet.title + ' · 展开答题面板') : null,
+      h('div', {
+        'data-quiz-draft-card': hidden ? 'hidden' : 'shown',
+        'aria-hidden': hidden ? 'true' : undefined,
+        style: {
+          display: hidden ? 'none' : 'block',
+          width: '100%',
+          minWidth: 0,
+        },
+      }, h(QuizCard, {
+        key,
+        sheet,
+        inputActions: actions,
+        onCollapse: () => hideQuiz(sid, key),
+      })));
+    }
+
+    function apply(ctx) {
+      const slots = ctx.slots ?? (typeof ctx.get === 'function' ? ctx.get('slots') : undefined);
+      if (!slots || typeof slots.inject !== 'function' || typeof slots.register !== 'function') {
+        console.error('[dsh-quiz-draft] slots 服务不可用，答题卡片未注册');
+        return;
+      }
+      slots.inject('tool.call.toolview', () => slots.register(
+        {
+          name: 'tool.call.toolview',
+          key: 'show_quiz',
+          label: '随堂点答',
+        },
+        QuizView
+      ));
+      slots.inject('conversation.chat.turnTail', () => slots.register(
+        {
+          name: 'conversation.chat.turnTail',
+          id: 'dsh-quiz-draft-panel',
+          order: 10,
+          label: '随堂点答答题面板',
+        },
+        QuizTail
+      ));
+    }
+
+    return {
+      inject: ['slots'],
+      apply,
+    };
+  },
+});
