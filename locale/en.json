@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Quiz Draft",
-    "description": "Generate an interactive quiz card at the end of the assistant's message (single choice, multiple choice, true/false, pagination, answer overview, collapse and reopen). Fill your answers into the input draft with one click, then send them yourself for grading. After the assistant submits grading, correct options turn green, wrongly selected options turn red, unselected options stay unchanged, and overall plus per-type accuracy is shown."
+    "description": "Generate an interactive quiz card at the end of the assistant's message (single choice, multiple choice, true/false, per-blank fill-in-the-blank, pagination, answer overview, collapse and reopen). Each blank gets its own input and can be filled into the input draft. After grading, options and blanks are colored, per-type accuracy is shown, and TXT/Markdown can be exported with answers and correct answers."
   }
 }

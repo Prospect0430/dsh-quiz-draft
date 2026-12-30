@@ -4,11 +4,20 @@
 
 export const inject = ['tools'];
 
-const TYPES = new Set(['单选', '多选', '判断']);
+const TYPES = new Set(['单选', '多选', '判断', '填空']);
+const TYPE_ORDER = ['单选', '多选', '判断', '填空'];
 const MAX_QUESTIONS = 100;
 const MIN_OPTIONS = 2;
 const MAX_OPTIONS = 8;
+const MAX_BLANKS = 8;
 const LETTERS = 'ABCDEFGH';
+const BLANK_PATTERN = /（[ \t　]*）|\([ \t　]*\)|_{2,}|＿{2,}/gu;
+
+/** 统计填空题干中的空位；未标空位时按末尾补一个空处理。 */
+export function countBlanks(stem) {
+  const found = (String(stem || '').match(BLANK_PATTERN) || []).length;
+  return Math.max(1, found);
+}
 
 function cleanText(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -56,7 +65,7 @@ export function normalizeQuiz(input) {
 
     const type = cleanText(raw.type);
     if (!TYPES.has(type)) {
-      throw new Error('第 ' + ordinal + ' 题的 type 必须是「单选」「多选」「判断」之一');
+      throw new Error('第 ' + ordinal + ' 题的 type 必须是「单选」「多选」「判断」「填空」之一');
     }
 
     const stem = typeof raw.stem === 'string' ? raw.stem.trim() : '';
@@ -75,8 +84,20 @@ export function normalizeQuiz(input) {
     usedNumbers.add(number);
 
     let options;
+    let blanks;
     if (type === '判断') {
       options = ['正确', '错误'];
+    } else if (type === '填空') {
+      if (raw.options !== undefined && raw.options !== null
+        && !(Array.isArray(raw.options) && raw.options.length === 0)) {
+        throw new Error('第 ' + ordinal + ' 题是填空题，不要提供 options；请用「（ ）」在题干中标出空位');
+      }
+      const found = (stem.match(BLANK_PATTERN) || []).length;
+      if (found > MAX_BLANKS) {
+        throw new Error('第 ' + ordinal + ' 题有 ' + found + ' 个空，填空题每题最多 ' + MAX_BLANKS + ' 个空，请拆成多题');
+      }
+      blanks = Math.max(1, found);
+      options = [];
     } else {
       if (!Array.isArray(raw.options)) {
         throw new Error('第 ' + ordinal + ' 题是' + type + '题，必须提供 options 数组');
@@ -99,7 +120,9 @@ export function normalizeQuiz(input) {
       }
     }
 
-    return { number, type, stem, options };
+    const question = { number, type, stem, options };
+    if (type === '填空') question.blanks = blanks;
+    return question;
   });
 
   const sheet = { title, questions };
@@ -107,18 +130,67 @@ export function normalizeQuiz(input) {
   return sheet;
 }
 
-const MAX_ANSWER_LENGTH = 200;
+const MAX_ANSWER_LENGTH = 2000;
 const MAX_GRADE_RESULTS = 100;
 
 /**
- * 把用户答案/正确答案归一化，便于比较。
- * 单选、多选：只保留 A–H 字母并转大写、去重、按字母排序（AC 与 CA 等价）。
- * 判断：把「对/错/√/×/true/false」等常见写法统一为「正确」「错误」。
- * 空字符串、-、—、－ 表示未作答。
+ * 解析填空题答案。支持卡片使用的「答案1」/「答案2」格式，也支持未加引号的
+ * 答案1/答案2；反斜线用于转义答案内的反斜线、「」和 /。空位写作 -。
+ * 返回按空顺序排列的字符串数组；整题空白或只有 - 时返回空数组。
  */
-export function normalizeAnswerKey(value) {
+export function parseFillParts(value) {
   const raw = cleanText(value);
-  if (!raw || raw === '-' || raw === '—' || raw === '－') return '';
+  if (!raw || /^[-—－]+$/u.test(raw)) return [];
+  if (/[「」]/u.test(raw)) {
+    const parts = [];
+    let i = 0;
+    while (i < raw.length) {
+      if (raw[i] !== '「') {
+        i += 1;
+        continue;
+      }
+      i += 1;
+      let buf = '';
+      while (i < raw.length && raw[i] !== '」') {
+        if (raw[i] === '\\' && i + 1 < raw.length) {
+          buf += raw[i + 1];
+          i += 2;
+        } else {
+          buf += raw[i];
+          i += 1;
+        }
+      }
+      if (i < raw.length) i += 1;
+      parts.push(buf.trim());
+    }
+    return parts.map((part) => (/^[-—－]*$/u.test(part) ? '' : part));
+  }
+  const pieces = [];
+  let buf = '';
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === '\\' && i + 1 < raw.length) {
+      buf += raw[i + 1];
+      i += 2;
+      continue;
+    }
+    if (raw[i] === '/' || raw[i] === '／') {
+      pieces.push(buf.trim());
+      buf = '';
+      i += 1;
+      continue;
+    }
+    buf += raw[i];
+    i += 1;
+  }
+  pieces.push(buf.trim());
+  if (pieces.length === 1 && /^[-—－]*$/u.test(pieces[0])) return [];
+  return pieces.map((part) => (/^[-—－]*$/u.test(part) ? '' : part));
+}
+
+function normalizeScalarAnswer(rawValue) {
+  const raw = cleanText(rawValue);
+  if (!raw || /^[-—－]+$/u.test(raw)) return '';
   const upper = raw.toUpperCase();
   if (['正确', '对', '√', '✓', 'TRUE', 'T'].includes(upper)) return '正确';
   if (['错误', '错', '×', '✗', 'FALSE', 'F'].includes(upper)) return '错误';
@@ -130,6 +202,48 @@ export function normalizeAnswerKey(value) {
     if (letters) return Array.from(new Set(letters.split(''))).sort().join('');
   }
   return upper.replace(/\s+/g, '');
+}
+
+/** 填空题每个空的比较键：只做大小写与空白归一，不套用选择题字母/判断题词语的规则。 */
+function normalizeFillScalar(rawValue) {
+  const raw = cleanText(rawValue);
+  if (!raw || /^[-—－]+$/u.test(raw)) return '';
+  return raw.toUpperCase().replace(/\s+/gu, '');
+}
+
+/** 填空题答案比较键：逐空归一后按 / 连接；单空答案不会因为形如 "BED"/"1/2" 被误判成选择题或分数。 */
+export function normalizeFillAnswer(value) {
+  const raw = cleanText(value);
+  if (!raw || /^[-—－]+$/u.test(raw)) return '';
+  const parts = parseFillParts(raw);
+  if (parts.length === 0) return '';
+  if (parts.length === 1) return normalizeFillScalar(parts[0]);
+  const normalized = parts.map((part) => normalizeFillScalar(part));
+  if (normalized.every((part) => !part)) return '';
+  return normalized.join('/');
+}
+
+/**
+ * 把用户答案/正确答案归一化，便于比较。
+ * 单选、多选：只保留 A–H 字母并转大写、去重、按字母排序（AC 与 CA 等价）。
+ * 判断：把「对/错/√/×/true/false」等常见写法统一为「正确」「错误」。
+ * 填空：支持「答案1」/「答案2」或 答案1/答案2，每个空分别归一化后用 / 连接。
+ * 空字符串、-、—、－ 表示未作答。
+ */
+export function normalizeAnswerKey(value) {
+  const raw = cleanText(value);
+  if (!raw || raw === '-' || raw === '—' || raw === '－') return '';
+  if (/[「」]/u.test(raw)) {
+    const parts = parseFillParts(raw);
+    if (parts.length === 0) return '';
+    if (parts.length === 1) return normalizeScalarAnswer(parts[0]);
+    return parts.map((part) => normalizeScalarAnswer(part)).join('/');
+  }
+  if (/[\/／]/u.test(raw) && !/^[A-H\s,，、;；/|.．]+$/i.test(raw)) {
+    const parts = parseFillParts(raw);
+    if (parts.length > 1) return parts.map((part) => normalizeScalarAnswer(part)).join('/');
+  }
+  return normalizeScalarAnswer(raw);
 }
 
 /**
@@ -179,11 +293,15 @@ export function normalizeGrade(input) {
       throw new Error('第 ' + number + ' 题的用户答案过长（最多 ' + MAX_ANSWER_LENGTH + ' 个字符）');
     }
 
-    const correctKey = normalizeAnswerKey(correctAnswer);
+    const type = cleanText(raw.type);
+    if (!TYPES.has(type)) {
+      throw new Error('第 ' + number + ' 条批改结果的 type 必须是「单选」「多选」「判断」「填空」之一');
+    }
+    const correctKey = type === '填空' ? normalizeFillAnswer(correctAnswer) : normalizeAnswerKey(correctAnswer);
     if (!correctKey) throw new Error('第 ' + number + ' 题的正确答案无效');
-    const userKey = normalizeAnswerKey(userAnswer);
+    const userKey = type === '填空' ? normalizeFillAnswer(userAnswer) : normalizeAnswerKey(userAnswer);
     const status = userKey === '' ? 'unanswered' : (userKey === correctKey ? 'correct' : 'wrong');
-    return { number, userAnswer, correctAnswer, status };
+    return { number, type, userAnswer, correctAnswer, status };
   });
 
   return { title, results };
@@ -212,16 +330,16 @@ const parameters = {
           },
           type: {
             type: 'string',
-            enum: ['单选', '多选', '判断'],
-            description: '题型：单选、多选或判断。',
+            enum: ['单选', '多选', '判断', '填空'],
+            description: '题型：单选、多选、判断或填空。',
           },
           stem: {
             type: 'string',
-            description: '题干。可在需要填写答案的位置用「（ ）」或「()」留出空位。',
+            description: '题干。选择题可在需要填写答案的位置用「（ ）」或「()」留出空白；填空题用 1–8 个「（ ）」或连续下划线标出空位，不要传答案。',
           },
           options: {
             type: 'array',
-            description: '仅单选/多选题需要：2–8 个互不相同的非空选项，不要带 A. / B. 前缀；判断题可省略（固定为 正确/错误）。',
+            description: '仅单选/多选题需要：2–8 个互不相同的非空选项，不要带 A. / B. 前缀；判断题和填空题省略此字段（判断题固定为 正确/错误）。',
             items: { type: 'string' },
           },
         },
@@ -244,12 +362,13 @@ const output = {
           type: 'object',
           properties: {
             number: { type: 'integer' },
-            type: { type: 'string', enum: ['单选', '多选', '判断'] },
+            type: { type: 'string', enum: ['单选', '多选', '判断', '填空'] },
             stem: { type: 'string' },
             options: {
               type: 'array',
               items: { type: 'string' },
             },
+            blanks: { type: 'integer' },
           },
           required: ['number', 'type', 'stem', 'options'],
         },
@@ -264,7 +383,7 @@ const output = {
     return [
       {
         type: 'text',
-        text: '已生成随堂点答' + label + '，共 ' + count + ' 题。答题卡片已显示给用户：请等待用户在卡片中作答后点击「填入输入框」并自行发送答案，再根据用户发送的作答内容批改和讲解，不要替用户作答或自动提交。批改后请调用 grade_quiz，逐题传回用户实际作答（userAnswer）与正确答案（correctAnswer），以便答题卡片着色并显示分题型正确率；未作答的题也要列入，userAnswer 用 - 表示。',
+        text: '已生成随堂点答' + label + '，共 ' + count + ' 题。答题卡片已显示给用户：请等待用户在卡片中作答（填空题每个空分别填写）后点击「填入输入框」并自行发送答案，再根据用户发送的作答内容批改和讲解，不要替用户作答或自动提交。批改后请调用 grade_quiz，逐题传回用户实际作答（userAnswer）与正确答案（correctAnswer），以便答题卡片着色并显示分题型正确率；未作答的题也要列入，userAnswer 用 - 表示。填空题的多空答案按卡片回填格式「答案1」/「答案2」回传，必须给出每个空的正确答案；批改后用户可导出 TXT/Markdown。',
       },
     ];
   },
@@ -283,9 +402,9 @@ export function apply(ctx) {
   tools.register({
     name: 'show_quiz',
     description:
-      '生成一份可交互的随堂点答试卷，由 DSH 原生答题卡片呈现（支持单选、多选、判断、翻页、查看全卷、修改答案，以及把作答结果填入当前输入框草稿，不自动发送）。' +
+      '生成一份可交互的随堂点答试卷，由 DSH 原生答题卡片呈现（支持单选、多选、判断、单空/多空填空、翻页、查看全卷、修改答案，以及把作答结果填入当前输入框草稿，不自动发送）。' +
       '当用户要求随堂点答、听写、小测、出题并作答、先作答再批改时调用。只出题、不提供答案、不替用户作答；用户自行发送答案后，再依据用户发送的作答内容批改讲解。' +
-      'questions 至少 1 题、最多 100 题；每题 type 为「单选」「多选」「判断」；单选/多选必须给出 2–8 个互不相同的 options（不带 A. 前缀）；判断题 options 可省略（固定显示 正确/错误）。题干可用「（ ）」留出答案空位。',
+      'questions 至少 1 题、最多 100 题；每题 type 为「单选」「多选」「判断」「填空」；单选/多选必须给出 2–8 个互不相同的 options（不带 A. 前缀）；判断题和填空题不要提供 options（判断题固定显示 正确/错误）。填空题在题干中用 1–8 个「（ ）」或连续下划线标出空位，每个空由用户在卡片中单独输入，不要传答案。',
     parameters,
     output,
     async execute(args) {
@@ -310,16 +429,21 @@ export function apply(ctx) {
           type: 'object',
           properties: {
             number: { type: 'integer', description: '原试卷的题号。' },
+            type: {
+              type: 'string',
+              enum: ['单选', '多选', '判断', '填空'],
+              description: '原试卷该题的题型，必须与 show_quiz 中保持一致；批改按题型分别统计正确率，填空按逐空答案比较。',
+            },
             userAnswer: {
               type: 'string',
-              description: '用户实际发送的该题作答：单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」；未作答写 - 或留空。',
+              description: '用户实际发送的该题作答：单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」，填空按卡片格式「答案1」/「答案2」（未填的空写 -）；整题未作答写 - 或留空。',
             },
             correctAnswer: {
               type: 'string',
-              description: '该题的正确答案，格式同 userAnswer：单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」。',
+              description: '该题的正确答案，格式同 userAnswer：单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」，填空必须包含每个空的答案，用「答案1」/「答案2」格式。',
             },
           },
-          required: ['number', 'userAnswer', 'correctAnswer'],
+          required: ['number', 'type', 'userAnswer', 'correctAnswer'],
         },
       },
     },
@@ -337,11 +461,12 @@ export function apply(ctx) {
             type: 'object',
             properties: {
               number: { type: 'integer' },
+              type: { type: 'string', enum: ['单选', '多选', '判断', '填空'] },
               userAnswer: { type: 'string' },
               correctAnswer: { type: 'string' },
               status: { type: 'string', enum: ['correct', 'wrong', 'unanswered'] },
             },
-            required: ['number', 'userAnswer', 'correctAnswer', 'status'],
+            required: ['number', 'type', 'userAnswer', 'correctAnswer', 'status'],
           },
         },
       },
@@ -373,9 +498,9 @@ export function apply(ctx) {
   tools.register({
     name: 'grade_quiz',
     description:
-      '用户发送随堂点答的作答后，由助手批改并调用本工具，把逐题批改结果写回答题卡片：正确选项高亮、错选标红，并展示各题型正确率。 ' +
+      '用户发送随堂点答的作答后，由助手批改并调用本工具，把逐题批改结果写回答题卡片：正确选项高亮、错选标红，并展示各题型正确率；批改后用户可在卡片上导出 TXT 或 Markdown。 ' +
       '仅在用户已经发送答案后调用；不要替用户作答。title 必须与最近一次 show_quiz 的标题一致。results 必须覆盖原试卷全部题号（未答也列出，userAnswer 用 - 或空）。' +
-      '每个 result 提供 number、userAnswer（用户实际发送的答案）和 correctAnswer（正确答案）；单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」。',
+      '每个 result 提供 number、type（原题题型：单选/多选/判断/填空）、userAnswer（用户实际发送的答案）和 correctAnswer（正确答案）；单选/多选用大写字母（多选如 AC），判断用「正确」或「错误」。填空题用「答案1」/「答案2」按空顺序表示每个空（未填写作 -），correctAnswer 必须给出全部空的正确答案，答案内的反斜线、「」需用反斜线转义。',
     parameters: gradeParameters,
     output: gradeOutput,
     async execute(args) {

@@ -13,8 +13,12 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const { useState, useMemo, useEffect } = React;
 
-    const TYPES = new Set(['单选', '多选', '判断']);
+    const TYPES = new Set(['单选', '多选', '判断', '填空']);
+    const TYPE_ORDER = ['单选', '多选', '判断', '填空'];
     const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    const BLANK_PATTERN = /（[ \t　]*）|\([ \t　]*\)|_{2,}|＿{2,}/gu;
+    const MAX_BLANKS = 8;
+    const MAX_FILL_LENGTH = 160;
 
     // 与 DSH 设计系统保持一致；变量缺失时退回可读的浅色值。
     const T = {
@@ -69,40 +73,55 @@ window.__ModuleLoader__.load({
         }
         used.add(number);
         let options;
+        let blanks;
         if (type === '判断') {
           options = ['正确', '错误'];
+        } else if (type === '填空') {
+          const found = (stem.match(BLANK_PATTERN) || []).length;
+          if (found > MAX_BLANKS) return null;
+          blanks = Math.max(1, found);
+          options = [];
         } else {
           if (!Array.isArray(q.options) || q.options.length < 2 || q.options.length > 8) return null;
           options = q.options.map((o) => (typeof o === 'string' ? o.trim() : ''));
           if (options.some((o) => !o)) return null;
         }
-        questions.push({ number, type, stem, options });
+        const question = { number, type, stem, options };
+        if (type === '填空') question.blanks = blanks;
+        questions.push(question);
       }
       const passage = typeof raw.passage === 'string' ? raw.passage.trim() : '';
       return { title, passage, questions };
     }
 
-    /** 从结果块读取试卷：优先持久化的 presentationMeta，其次原始参数。 */
+    const sheetCache = new WeakMap();
+    const gradingCache = new WeakMap();
+
+    /** 从结果块读取试卷：优先持久化的 presentationMeta，其次原始参数；结果按根节点缓存。 */
     function readSheet(block) {
       if (!block || typeof block !== 'object') return null;
+      if (sheetCache.has(block)) return sheetCache.get(block);
+      let result = null;
       const fromMeta = block.meta && typeof block.meta === 'object' ? normalizeSheet(block.meta) : null;
-      if (fromMeta) return fromMeta;
-      const rawArgs = block.call && typeof block.call.argsRaw === 'string' ? block.call.argsRaw : '';
-      if (rawArgs.trim()) {
-        try {
-          const parsed = normalizeSheet(JSON.parse(rawArgs));
-          if (parsed) return parsed;
-        } catch (_) { /* ignore */ }
+      if (fromMeta) {
+        result = fromMeta;
+      } else {
+        const rawArgs = block.call && typeof block.call.argsRaw === 'string' ? block.call.argsRaw : '';
+        if (rawArgs.trim()) {
+          try {
+            result = normalizeSheet(JSON.parse(rawArgs));
+          } catch (_) { /* ignore */ }
+        }
+        if (!result && block.args && typeof block.args === 'object') {
+          result = normalizeSheet(block.args);
+        }
       }
-      if (block.args && typeof block.args === 'object') {
-        const fromArgs = normalizeSheet(block.args);
-        if (fromArgs) return fromArgs;
-      }
-      return null;
+      sheetCache.set(block, result);
+      return result;
     }
 
-    /** 归一化答案用于比较：多选忽略顺序，判断题统一「正确/错误」写法。 */
-    function normalizeAnswerKey(value) {
+    /** 归一化单选题与判断题的标量答案。 */
+    function normalizeScalarAnswer(value) {
       const raw = typeof value === 'string' ? value.trim() : '';
       if (!raw || raw === '-' || raw === '—' || raw === '－') return '';
       const upper = raw.toUpperCase();
@@ -118,6 +137,103 @@ window.__ModuleLoader__.load({
       return upper.replace(/\s+/g, '');
     }
 
+    /** 填空题比较键：只忽略大小写与空白，不能把 BED/TRUE/1/2 等答案误当成选项/判断词。 */
+    function normalizeFillScalar(value) {
+      const raw = typeof value === 'string' ? value.trim() : '';
+      if (!raw || /^[-—－]+$/u.test(raw)) return '';
+      return raw.toUpperCase().replace(/\s+/gu, '');
+    }
+
+    /** 解析卡片回填格式「答案1」/「答案2」；也兼容不带引号的 答案1/答案2。 */
+    function parseFillParts(value) {
+      const raw = typeof value === 'string' ? value.trim() : '';
+      if (!raw || /^[-—－]+$/u.test(raw)) return [];
+      if (/[「」]/u.test(raw)) {
+        const parts = [];
+        let i = 0;
+        while (i < raw.length) {
+          if (raw[i] !== '「') {
+            i += 1;
+            continue;
+          }
+          i += 1;
+          let buf = '';
+          while (i < raw.length && raw[i] !== '」') {
+            if (raw[i] === '\\' && i + 1 < raw.length) {
+              buf += raw[i + 1];
+              i += 2;
+            } else {
+              buf += raw[i];
+              i += 1;
+            }
+          }
+          if (i < raw.length) i += 1;
+          parts.push(buf.trim());
+        }
+        return parts.map((part) => (/^[-—－]*$/u.test(part) ? '' : part));
+      }
+      const pieces = [];
+      let buf = '';
+      let i = 0;
+      while (i < raw.length) {
+        if (raw[i] === '\\' && i + 1 < raw.length) {
+          buf += raw[i + 1];
+          i += 2;
+          continue;
+        }
+        if (raw[i] === '/' || raw[i] === '／') {
+          pieces.push(buf.trim());
+          buf = '';
+          i += 1;
+          continue;
+        }
+        buf += raw[i];
+        i += 1;
+      }
+      pieces.push(buf.trim());
+      if (pieces.length === 1 && /^[-—－]*$/u.test(pieces[0])) return [];
+      return pieces.map((part) => (/^[-—－]*$/u.test(part) ? '' : part));
+    }
+
+    function fillPartsAligned(value, count) {
+      const raw = typeof value === 'string' ? value.trim() : '';
+      const empty = [];
+      for (let i = 0; i < count; i += 1) empty.push('');
+      if (!raw || /^[-—－]+$/u.test(raw)) return empty;
+      // A single blank may itself contain "/" (e.g. 1/2); only split unquoted slashes when there are multiple blanks.
+      let parts;
+      if (count === 1 && !/[「」]/u.test(raw)) {
+        parts = [raw];
+      } else {
+        parts = parseFillParts(raw);
+      }
+      for (let i = 0; i < count; i += 1) {
+        if (parts[i] !== undefined) empty[i] = parts[i];
+      }
+      return empty;
+    }
+
+    function quoteFillValue(value) {
+      return '「' + String(value).replace(/[\\「」]/gu, (ch) => '\\' + ch) + '」';
+    }
+
+    /** 归一化答案用于比较：多选忽略顺序，判断题统一「正确/错误」，填空逐空归一化。 */
+    function normalizeAnswerKey(value) {
+      const raw = typeof value === 'string' ? value.trim() : '';
+      if (!raw || raw === '-' || raw === '—' || raw === '－') return '';
+      if (/[「」]/u.test(raw)) {
+        const parts = parseFillParts(raw);
+        if (parts.length === 0) return '';
+        if (parts.length === 1) return normalizeScalarAnswer(parts[0]);
+        return parts.map((part) => normalizeScalarAnswer(part)).join('/');
+      }
+      if (/[\/／]/u.test(raw) && !/^[A-H\s,，、;；/|.．]+$/i.test(raw)) {
+        const parts = parseFillParts(raw);
+        if (parts.length > 1) return parts.map((part) => normalizeScalarAnswer(part)).join('/');
+      }
+      return normalizeScalarAnswer(raw);
+    }
+
     function normalizeGrading(raw) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
       if (!Array.isArray(raw.results) || raw.results.length === 0) return null;
@@ -131,6 +247,7 @@ window.__ModuleLoader__.load({
         used.add(number);
         results.push({
           number,
+          type: typeof item.type === 'string' ? item.type.trim() : '',
           userAnswer: typeof item.userAnswer === 'string' ? item.userAnswer.trim() : '',
           correctAnswer: item.correctAnswer.trim(),
         });
@@ -143,26 +260,31 @@ window.__ModuleLoader__.load({
 
     function readGrading(block) {
       if (!block || typeof block !== 'object') return null;
+      if (gradingCache.has(block)) return gradingCache.get(block);
+      let result = null;
       const fromMeta = block.meta && typeof block.meta === 'object' ? normalizeGrading(block.meta) : null;
-      if (fromMeta) return fromMeta;
-      const rawArgs = block.call && typeof block.call.argsRaw === 'string' ? block.call.argsRaw : '';
-      if (rawArgs.trim()) {
-        try {
-          const parsed = normalizeGrading(JSON.parse(rawArgs));
-          if (parsed) return parsed;
-        } catch (_) { /* ignore */ }
+      if (fromMeta) {
+        result = fromMeta;
+      } else {
+        const rawArgs = block.call && typeof block.call.argsRaw === 'string' ? block.call.argsRaw : '';
+        if (rawArgs.trim()) {
+          try {
+            result = normalizeGrading(JSON.parse(rawArgs));
+          } catch (_) { /* ignore */ }
+        }
+        if (!result && block.args && typeof block.args === 'object') {
+          result = normalizeGrading(block.args);
+        }
       }
-      if (block.args && typeof block.args === 'object') {
-        const fromArgs = normalizeGrading(block.args);
-        if (fromArgs) return fromArgs;
-      }
-      return null;
+      gradingCache.set(block, result);
+      return result;
     }
 
     /** 按题型把用户答案/正确答案解析成当前题目的选项下标或规范答案。 */
     function canonicalForQuestion(q, value) {
       const raw = typeof value === 'string' ? value.trim() : '';
       if (!raw || raw === '-' || raw === '—' || raw === '－') return '';
+      if (q.type === '填空') return normalizeFillScalar(raw);
       if (q.type === '判断') {
         const upper = raw.toUpperCase();
         if (['正确', '对', '√', '✓', 'TRUE', 'T', 'A', '①'].includes(upper)) return '正确';
@@ -184,7 +306,7 @@ window.__ModuleLoader__.load({
     }
 
     function answerIndicesFor(q, canonical) {
-      if (!canonical) return [];
+      if (!canonical || q.type === '填空') return [];
       if (q.type === '判断') {
         if (canonical === '正确') return [0];
         if (canonical === '错误') return [1];
@@ -197,6 +319,149 @@ window.__ModuleLoader__.load({
         .sort((a, b) => a - b);
     }
 
+    function fillBlankCount(q) {
+      if (!q || q.type !== '填空') return 0;
+      return Number.isInteger(q.blanks) ? Math.max(1, Math.min(MAX_BLANKS, q.blanks)) : 1;
+    }
+
+    function fillDisplay(parts) {
+      return parts.map((part) => quoteFillValue(part || '')).join('/');
+    }
+
+    function answerDisplayText(q, key) {
+      if (!key) return '未作答';
+      if (q.type === '判断') return key === '正确' ? '正确' : key === '错误' ? '错误' : key;
+      if (q.type === '填空') return key;
+      return key
+        .split('')
+        .map((ch) => {
+          const idx = LETTERS.indexOf(ch);
+          const text = idx >= 0 && q.options[idx] !== undefined ? q.options[idx] : '';
+          return ch + (text ? '. ' + text : '');
+        })
+        .join('；');
+    }
+
+    function exportBaseName(title) {
+      const cleaned = String(title || '随堂点答')
+        .replace(/[\r\n\t]+/gu, ' ')
+        .replace(/[<>:"/\\|?*]/gu, ' ')
+        .replace(/\s+/gu, '_')
+        .replace(/^_+|_+$/gu, '')
+        .slice(0, 60);
+      return cleaned || '随堂点答';
+    }
+
+    /** 根据用户作答与批改结果构建 TXT / Markdown 导出内容；答案与批改结果始终来自实际数据。 */
+    function buildExportText(sheet, grading, format) {
+      if (!sheet || !grading || !Array.isArray(grading.results)) return '';
+      const byNumber = new Map(grading.results.map((item) => [item.number, item]));
+      const questions = sheet.questions;
+      const rows = questions.map((q) => {
+        const item = byNumber.get(q.number);
+        const blanks = fillBlankCount(q);
+        let userKey;
+        let correctKey;
+        let userText;
+        let correctText;
+        let status;
+        if (q.type === '填空') {
+          const userParts = fillPartsAligned(item && item.userAnswer, blanks);
+          const correctParts = fillPartsAligned(item && item.correctAnswer, blanks);
+          const userNorm = userParts.map((part) => normalizeFillScalar(part));
+          const correctNorm = correctParts.map((part) => normalizeFillScalar(part));
+          userText = userNorm.some(Boolean) ? fillDisplay(userParts) : '未作答';
+          correctText = correctNorm.some(Boolean) ? fillDisplay(correctParts) : '未提供';
+          userKey = userNorm.join('/');
+          correctKey = correctNorm.join('/');
+          status = !userNorm.some(Boolean)
+            ? 'unanswered'
+            : (correctNorm.every(Boolean) && userNorm.every((part, idx) => part === correctNorm[idx]) ? 'correct' : 'wrong');
+        } else {
+          userKey = item ? canonicalForQuestion(q, item.userAnswer) : '';
+          correctKey = item ? canonicalForQuestion(q, item.correctAnswer) : '';
+          userText = answerDisplayText(q, userKey);
+          correctText = correctKey ? answerDisplayText(q, correctKey) : '未提供';
+          status = !userKey ? 'unanswered' : (correctKey && userKey === correctKey ? 'correct' : 'wrong');
+        }
+        return { q, userKey, correctKey, userText, correctText, status };
+      });
+      const total = questions.length;
+      const correctCount = rows.filter((row) => row.status === 'correct').length;
+      const correctPct = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+      const typeStats = [];
+      for (const type of TYPE_ORDER) {
+        const sameType = rows.filter((row) => row.q.type === type);
+        if (sameType.length === 0) continue;
+        const correct = sameType.filter((row) => row.status === 'correct').length;
+        typeStats.push({ type, total: sameType.length, correct, pct: Math.round((correct / sameType.length) * 100) });
+      }
+      const statusLabel = { correct: '正确', wrong: '错误', unanswered: '未作答' };
+      const lines = [];
+      if (format === 'md') {
+        lines.push('# ' + sheet.title, '');
+        lines.push('- **总成绩**：正确 ' + correctCount + ' / ' + total + '（' + correctPct + '%）');
+        lines.push('- **分题型正确率**：' + typeStats.map((s) => s.type + ' ' + s.correct + '/' + s.total + ' · ' + s.pct + '%').join('；'), '');
+        if (sheet.passage) {
+          lines.push('## 阅读材料', '', sheet.passage, '');
+        }
+        lines.push('## 题目、作答与答案', '');
+        rows.forEach((row) => {
+          const q = row.q;
+          lines.push('### ' + q.number + '. ' + q.type + ' · ' + statusLabel[row.status], '');
+          lines.push(q.stem, '');
+          q.options.forEach((text, oi) => {
+            const key = q.type === '判断' ? text : LETTERS[oi] + '. ' + text;
+            lines.push('- ' + key);
+          });
+          if (q.options.length > 0) lines.push('');
+          lines.push('- **你的作答**：' + row.userText);
+          lines.push('- **正确答案**：' + row.correctText);
+          lines.push('- **批改结果**：' + statusLabel[row.status], '');
+        });
+      } else {
+        lines.push('《' + sheet.title + '》', '');
+        lines.push('总成绩：正确 ' + correctCount + ' / ' + total + '（' + correctPct + '%）');
+        lines.push('分题型正确率：' + typeStats.map((s) => s.type + ' ' + s.correct + '/' + s.total + ' · ' + s.pct + '%').join('；'), '');
+        if (sheet.passage) {
+          lines.push('阅读材料：', sheet.passage, '');
+        }
+        lines.push('----------------------------------------', '');
+        rows.forEach((row) => {
+          const q = row.q;
+          lines.push(q.number + '. [' + q.type + '] ' + q.stem, '');
+          q.options.forEach((text, oi) => {
+            lines.push('   ' + (q.type === '判断' ? text : LETTERS[oi] + '. ' + text));
+          });
+          if (q.options.length > 0) lines.push('');
+          lines.push('   你的作答：' + row.userText);
+          lines.push('   正确答案：' + row.correctText);
+          lines.push('   批改结果：' + statusLabel[row.status], '');
+        });
+      }
+      return lines.join('\n').replace(/\n{3,}/gu, '\n\n').trimEnd() + '\n';
+    }
+
+    function downloadText(filename, text, mime) {
+      if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined'
+        || typeof URL.createObjectURL !== 'function') {
+        throw new Error('当前环境不支持文件下载');
+      }
+      const blob = new Blob([text], { type: mime + ';charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      try {
+        link.click();
+      } finally {
+        link.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ } }, 1500);
+      }
+    }
+
     function nodeSeq(node) {
       if (!node) return -1;
       const root = node.data && node.data.root;
@@ -204,12 +469,33 @@ window.__ModuleLoader__.load({
       return Number.isFinite(node.anchorSeq) ? node.anchorSeq : -1;
     }
 
-    function findLatestResultNode(snapshot, predicate) {
-      if (!snapshot || !snapshot.timeline || !snapshot.locations || !snapshot.nodes) return undefined;
+    const EMPTY_SELECTION = Object.freeze({
+      quizNode: null,
+      gradeNode: null,
+      quizRoot: null,
+      gradeRoot: null,
+      sheet: null,
+      grade: null,
+    });
+    const selectionBySnapshot = new WeakMap();
+    let lastSelection = EMPTY_SELECTION;
+
+    /**
+     * 一次遍历同时选出最近一次有效 show_quiz 与 grade_quiz。
+     * 以 snapshot 为粒度缓存，并在快照更新但两个根节点未变时复用同一个结果对象，
+     * 这样流式输出期间 turnTail 不会因为“选中项没变”而反复重渲染整张题卡。
+     */
+    function selectLatestQuizState(snapshot) {
+      if (!snapshot || !snapshot.timeline || !snapshot.locations || !snapshot.nodes) return EMPTY_SELECTION;
+      const cached = selectionBySnapshot.get(snapshot);
+      if (cached) return cached;
       const turnOrder = snapshot.timeline.turnOrder;
-      if (!turnOrder || typeof turnOrder.length !== 'number') return undefined;
-      let latestNode;
-      let latestSeq = -Infinity;
+      if (!turnOrder || typeof turnOrder.length !== 'number') return EMPTY_SELECTION;
+
+      let quizNode = null;
+      let gradeNode = null;
+      let quizSeq = -Infinity;
+      let gradeSeq = -Infinity;
       for (let i = 0; i < turnOrder.length; i += 1) {
         const keys = snapshot.locations.getTurn(turnOrder[i]);
         if (!keys) continue;
@@ -218,25 +504,37 @@ window.__ModuleLoader__.load({
           if (!node || node.kind !== 'tool-call') continue;
           const root = node.data && node.data.root;
           if (!root || root.kind !== 'tool-result' || root.isError) continue;
-          if (!predicate(root)) continue;
+          if (root.name !== 'show_quiz' && root.name !== 'grade_quiz') continue;
           const seq = nodeSeq(node);
-          if (seq >= latestSeq) {
-            latestSeq = seq;
-            latestNode = node;
+          if (root.name === 'show_quiz') {
+            if (seq >= quizSeq && readSheet(root)) {
+              quizSeq = seq;
+              quizNode = node;
+            }
+          } else if (seq >= gradeSeq && readGrading(root)) {
+            gradeSeq = seq;
+            gradeNode = node;
           }
         }
       }
-      return latestNode;
-    }
 
-    /** 最近一次成功返回、且包含可渲染试卷的 show_quiz 工具根调用。 */
-    function findLatestQuizNode(snapshot) {
-      return findLatestResultNode(snapshot, (root) => root.name === 'show_quiz' && !!readSheet(root));
-    }
-
-    /** 最近一次成功返回、且包含可渲染批改结果的 grade_quiz 工具根调用。 */
-    function findLatestGradeNode(snapshot) {
-      return findLatestResultNode(snapshot, (root) => root.name === 'grade_quiz' && !!readGrading(root));
+      if (quizNode === lastSelection.quizNode && gradeNode === lastSelection.gradeNode) {
+        selectionBySnapshot.set(snapshot, lastSelection);
+        return lastSelection;
+      }
+      const quizRoot = quizNode && quizNode.data ? quizNode.data.root : null;
+      const gradeRoot = gradeNode && gradeNode.data ? gradeNode.data.root : null;
+      const selection = {
+        quizNode,
+        gradeNode,
+        quizRoot,
+        gradeRoot,
+        sheet: quizRoot ? readSheet(quizRoot) : null,
+        grade: gradeRoot ? readGrading(gradeRoot) : null,
+      };
+      lastSelection = selection;
+      selectionBySnapshot.set(snapshot, selection);
+      return selection;
     }
 
     function turnNumberOfNode(node) {
@@ -358,6 +656,7 @@ window.__ModuleLoader__.load({
       const pageSize = total <= 4 ? total : (total % 3 === 0 ? 3 : 4);
       const pageCount = Math.max(1, Math.ceil(total / pageSize));
       const mixed = new Set(questions.map((q) => q.type)).size > 1;
+      const hasFill = questions.some((q) => q.type === '填空');
       const graded = !!(grading && Array.isArray(grading.results));
 
       const [answers, setAnswers] = useState(() => {
@@ -367,8 +666,14 @@ window.__ModuleLoader__.load({
         questions.forEach((q, idx) => {
           const item = byNumber.get(q.number);
           if (!item) return;
-          const chosen = answerIndicesFor(q, canonicalForQuestion(q, item.userAnswer));
-          if (chosen.length > 0) initial[idx] = chosen;
+          if (q.type === '填空') {
+            const count = fillBlankCount(q);
+            const parts = fillPartsAligned(item.userAnswer, count);
+            if (parts.some((part) => part.trim() !== '')) initial[idx] = parts;
+          } else {
+            const chosen = answerIndicesFor(q, canonicalForQuestion(q, item.userAnswer));
+            if (chosen.length > 0) initial[idx] = chosen;
+          }
         });
         return initial;
       });
@@ -389,6 +694,32 @@ window.__ModuleLoader__.load({
         if (!graded) return null;
         const q = questions[idx];
         const item = gradeByNumber.get(q.number);
+        if (q.type === '填空') {
+          const count = fillBlankCount(q);
+          const userParts = fillPartsAligned(item && item.userAnswer, count);
+          const correctParts = fillPartsAligned(item && item.correctAnswer, count);
+          const userNorm = userParts.map((part) => normalizeFillScalar(part));
+          const correctNorm = correctParts.map((part) => normalizeFillScalar(part));
+          const hasUser = userNorm.some(Boolean);
+          const status = !hasUser
+            ? 'unanswered'
+            : (correctNorm.every(Boolean) && userNorm.every((part, i) => part === correctNorm[i]) ? 'correct' : 'wrong');
+          const blankTones = userNorm.map((part, i) => {
+            if (!part) return 'neutral';
+            return correctNorm[i] && part === correctNorm[i] ? 'correct' : 'wrong';
+          });
+          return {
+            item,
+            userKey: userNorm.join('/'),
+            correctKey: correctNorm.join('/'),
+            status,
+            userParts,
+            correctParts,
+            userNorm,
+            correctNorm,
+            blankTones,
+          };
+        }
         const userKey = item ? canonicalForQuestion(q, item.userAnswer) : '';
         const correctKey = item ? canonicalForQuestion(q, item.correctAnswer) : '';
         const status = !item || !userKey
@@ -427,6 +758,13 @@ window.__ModuleLoader__.load({
       function answerOf(q, idx) {
         const chosen = chosenOf(idx);
         if (chosen.length === 0) return '';
+        if (q.type === '填空') {
+          const count = fillBlankCount(q);
+          const parts = [];
+          for (let i = 0; i < count; i += 1) parts.push(typeof chosen[i] === 'string' ? chosen[i] : '');
+          if (!parts.some((part) => part.trim() !== '')) return '';
+          return fillDisplay(parts);
+        }
         if (q.type === '判断') return q.options[chosen[0]] || '';
         return chosen.map((i) => LETTERS[i] || '').join('');
       }
@@ -435,8 +773,20 @@ window.__ModuleLoader__.load({
         .map((q, idx) => q.number + '.' + (answerOf(q, idx) || '-'))
         .join(' ');
       let answeredCount = 0;
+      let anyAnsweredCount = 0;
       for (let i = 0; i < total; i += 1) {
-        if (chosenOf(i).length > 0) answeredCount += 1;
+        const q = questions[i];
+        const chosen = chosenOf(i);
+        if (q.type === '填空') {
+          const count = fillBlankCount(q);
+          const stateParts = [];
+          for (let b = 0; b < count; b += 1) stateParts.push(typeof chosen[b] === 'string' ? chosen[b].trim() : '');
+          if (stateParts.some(Boolean)) anyAnsweredCount += 1;
+          if (stateParts.every(Boolean)) answeredCount += 1;
+        } else if (chosen.length > 0) {
+          answeredCount += 1;
+          anyAnsweredCount += 1;
+        }
       }
       let correctCount = 0;
       const typeStats = [];
@@ -445,7 +795,7 @@ window.__ModuleLoader__.load({
           const info = gradeInfoOf(i);
           if (info && info.status === 'correct') correctCount += 1;
         }
-        for (const type of ['单选', '多选', '判断']) {
+        for (const type of TYPE_ORDER) {
           const indices = questions.map((q, idx) => (q.type === type ? idx : -1)).filter((idx) => idx >= 0);
           if (indices.length === 0) continue;
           const correct = indices.filter((idx) => {
@@ -482,6 +832,25 @@ window.__ModuleLoader__.load({
         });
       }
 
+      function setBlank(idx, blankIndex, value) {
+        if (graded) return;
+        const q = questions[idx];
+        if (!q || q.type !== '填空') return;
+        const count = fillBlankCount(q);
+        const nextValue = String(value || '').slice(0, MAX_FILL_LENGTH);
+        setStatusNote('');
+        setAnswers((prev) => {
+          const cur = [];
+          const existing = Array.isArray(prev[idx]) ? prev[idx] : [];
+          for (let i = 0; i < count; i += 1) cur.push(typeof existing[i] === 'string' ? existing[i] : '');
+          cur[blankIndex] = nextValue;
+          const copy = Object.assign({}, prev);
+          if (cur.some((part) => part.trim() !== '')) copy[idx] = cur;
+          else delete copy[idx];
+          return copy;
+        });
+      }
+
       function goPage(next) {
         const clamped = Math.max(0, Math.min(pageCount - 1, next));
         setPage(clamped);
@@ -502,7 +871,7 @@ window.__ModuleLoader__.load({
       }
 
       function handleFill() {
-        if (graded || busy || !canDraft || answeredCount === 0 || compact === inserted) return;
+        if (graded || busy || !canDraft || anyAnsweredCount === 0 || compact === inserted) return;
         setStatusNote('');
         let result;
         try {
@@ -529,11 +898,27 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function handleExport(format) {
+        if (!graded) return;
+        try {
+          const text = buildExportText(sheet, grading, format);
+          if (!text) throw new Error('没有可导出的题目或答案');
+          const ext = format === 'md' ? 'md' : 'txt';
+          const mime = format === 'md' ? 'text/markdown' : 'text/plain';
+          downloadText('随堂点答_' + exportBaseName(sheet.title) + '.' + ext, text, mime);
+          setStatusNote('');
+        } catch (err) {
+          setStatusNote('导出失败：' + ((err && err.message) || '未知错误'));
+        }
+      }
+
       const guide = graded
-        ? '批改结果：绿色 ✓ 为正确选项（漏选的正确项同样标绿），红色 ✗ 为错选，其余未选选项保持原样。'
+        ? '批改结果：绿色 ✓ 为正确项（多选题漏选的正确项同样标绿），红色 ✗ 为错选或错填，其余未选选项保持原样；填空题逐空标色并附正确答案。'
         : mixed
-          ? '点击括号或选项作答，再点一次可取消。'
-          : questions[0].type + '题 · 点击括号或选项作答，再点一次可取消。';
+          ? (hasFill ? '点击括号或选项作答，填空题在题干空位逐空填写；再点一次可取消。' : '点击括号或选项作答，再点一次可取消。')
+          : questions[0].type === '填空'
+            ? '填空题共 ' + questions[0].blanks + ' 空，在题干空位逐空填写即可。'
+            : questions[0].type + '题 · 点击括号或选项作答，再点一次可取消。';
 
       const baseStatus = graded
         ? '已批改：答对 ' + correctCount + ' / ' + total + '（' + correctPct + '%），未答按错误计入，答案已锁定。'
@@ -544,13 +929,15 @@ window.__ModuleLoader__.load({
             : inserted
               ? '答案已修改，可再次点击「填入输入框」更新草稿（不会自动发送）。'
               : answeredCount === 0
-                ? '选项只保存在本卡片中，不会自动发送。'
+                ? (hasFill ? '作答只保存在本卡片中，不会自动发送。' : '选项只保存在本卡片中，不会自动发送。')
                 : answeredCount === total
                   ? '已全部作答。点击「填入输入框」写入草稿，再由你自行发送。'
-                  : '还有 ' + (total - answeredCount) + ' 题未答，空题记为 -。填入后由你自行发送。';
+                  : hasFill
+                    ? '还有 ' + (total - answeredCount) + ' 题未答完（填空题需填满所有空），未作答题记为 -。填入后由你自行发送。'
+                    : '还有 ' + (total - answeredCount) + ' 题未答，空题记为 -。填入后由你自行发送。';
       const statusText = statusNote || baseStatus;
 
-      const fillDisabled = busy || !canDraft || answeredCount === 0 || compact === inserted;
+      const fillDisabled = busy || !canDraft || anyAnsweredCount === 0 || compact === inserted;
       const fillLabel = busy ? '正在填入…' : (compact === inserted && inserted ? '已填入' : '填入输入框');
 
       function renderQuestion(idx) {
@@ -572,68 +959,165 @@ window.__ModuleLoader__.load({
           if (selected) return 'wrong';
           return 'neutral';
         }
-        const blankTone = info
-          ? (info.status === 'correct' ? 'correct' : info.status === 'wrong' ? 'wrong' : 'neutral')
-          : 'neutral';
-        const blankColor = blankTone === 'correct' ? T.success : blankTone === 'wrong' ? T.danger : T.brand;
-        const blankBg = blankTone === 'correct' ? T.successBg : blankTone === 'wrong' ? T.dangerBg : T.selectedBg;
-
-        // 题干空位：「（ ）」或「()」处插入可点击的答案空白。
-        const stem = q.stem;
-        const slot = stem.match(/（[ 　]*）|\([ 　]*\)/u);
-        let base;
-        let tail;
-        if (slot) {
-          base = stem.slice(0, slot.index);
-          tail = stem.slice(slot.index + slot[0].length);
+        const isFill = q.type === '填空';
+        let blank = null;
+        let fillNodes = null;
+        if (isFill) {
+          const count = fillBlankCount(q);
+          const renderFillBlank = (bi) => {
+            const value = typeof chosen[bi] === 'string' ? chosen[bi] : '';
+            const tone = info && Array.isArray(info.blankTones) ? (info.blankTones[bi] || 'neutral') : 'neutral';
+            if (graded) {
+              const toneColor = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : T.ink;
+              const toneBg = tone === 'correct' ? T.successBg : tone === 'wrong' ? T.dangerBg : T.soft;
+              const toneBorder = tone === 'correct' ? T.success : tone === 'wrong' ? T.danger : T.line;
+              return h('span', {
+                key: 'fill-' + bi,
+                'data-quiz-blank': idx,
+                'data-blank-index': bi,
+                'data-quiz-tone': tone,
+                'aria-label': '第' + q.number + '题第' + (bi + 1) + '空，' + (value || '未填') + '，'
+                  + (tone === 'correct' ? '回答正确' : tone === 'wrong' ? '回答错误' : '未作答'),
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'baseline',
+                  gap: '3px',
+                  verticalAlign: 'baseline',
+                  boxSizing: 'border-box',
+                  minWidth: '3.4em',
+                  maxWidth: '100%',
+                  margin: '0 2px',
+                  padding: '0 7px',
+                  border: '1px solid ' + toneBorder,
+                  borderRadius: '6px',
+                  background: toneBg,
+                  color: toneColor,
+                  lineHeight: 1.7,
+                  fontWeight: 600,
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'anywhere',
+                },
+              },
+                h('span', null, value || '未填'),
+                tone !== 'neutral' ? h('span', { 'aria-hidden': 'true' }, tone === 'correct' ? '✓' : '✗') : null
+              );
+            }
+            const width = Math.max(4.2, Math.min(22, (value.length || 2) + 2.8)) + 'em';
+            return h('input', {
+              key: 'fill-' + bi,
+              type: 'text',
+              'data-quiz-blank': idx,
+              'data-blank-index': bi,
+              'aria-label': '第' + q.number + '题第' + (bi + 1) + '空',
+              title: '第' + (bi + 1) + '空，最多 ' + MAX_FILL_LENGTH + ' 个字符',
+              placeholder: '第' + (bi + 1) + '空',
+              value,
+              maxLength: MAX_FILL_LENGTH,
+              spellCheck: false,
+              autoComplete: 'off',
+              onChange: (event) => setBlank(idx, bi, event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter' && !(event.nativeEvent && event.nativeEvent.isComposing)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }
+              },
+              style: {
+                display: 'inline-block',
+                verticalAlign: 'baseline',
+                boxSizing: 'border-box',
+                width,
+                minWidth: '4.2em',
+                maxWidth: '100%',
+                margin: '0 2px',
+                padding: '0 6px',
+                border: '1px solid ' + T.line,
+                borderBottom: '1px dashed ' + T.brand,
+                borderRadius: '6px',
+                background: T.soft,
+                color: T.ink,
+                font: 'inherit',
+                fontWeight: 500,
+                lineHeight: 1.65,
+                outlineOffset: '1px',
+              },
+            });
+          };
+          const chunks = String(q.stem).split(BLANK_PATTERN);
+          fillNodes = [h('span', { key: 'num' }, q.number + '. ')];
+          if (chunks.length === 1) {
+            fillNodes.push(h('span', { key: 'text-0' }, chunks[0]));
+            fillNodes.push(renderFillBlank(0));
+          } else {
+            for (let ci = 0; ci < chunks.length; ci += 1) {
+              fillNodes.push(h('span', { key: 'text-' + ci }, chunks[ci]));
+              if (ci < chunks.length - 1) fillNodes.push(renderFillBlank(ci));
+            }
+          }
         } else {
-          base = stem.replace(/[。！？.?!]$/u, '');
-          tail = stem.slice(base.length) || '。';
-        }
+          const blankTone = info
+            ? (info.status === 'correct' ? 'correct' : info.status === 'wrong' ? 'wrong' : 'neutral')
+            : 'neutral';
+          const blankColor = blankTone === 'correct' ? T.success : blankTone === 'wrong' ? T.danger : T.brand;
+          const blankBg = blankTone === 'correct' ? T.successBg : blankTone === 'wrong' ? T.dangerBg : T.selectedBg;
 
-        const blank = h('button', {
-          type: 'button',
-          'data-quiz-blank': idx,
-          'aria-expanded': isOpen,
-          'aria-controls': 'dsh-quiz-tray-' + idx,
-          'aria-label': '第' + q.number + '题，' + q.type + '，' + (answer || '未答') + gradeWord + '，展开或收起选项',
-          title: '点击选择答案',
-          style: {
-            display: 'inline-flex',
-            alignItems: 'baseline',
-            justifyContent: 'center',
-            verticalAlign: 'baseline',
-            padding: '0 2px',
-            margin: '0 2px',
-            lineHeight: 1.8,
-            whiteSpace: 'nowrap',
-            font: 'inherit',
-            fontWeight: 600,
-            fontVariantNumeric: 'tabular-nums',
-            color: blankColor,
-            background: blankBg,
-            border: 0,
-            borderRadius: '6px',
-            cursor: 'pointer',
-            boxShadow: isOpen ? 'inset 0 0 0 1.5px ' + blankColor : 'none',
-          },
-          onClick: () => {
-            setOpenIdx(isOpen ? null : idx);
-            setStatusNote('');
-          },
-        },
-          '（',
-          h('span', {
+          // 题干空位：「（ ）」或「()」处插入可点击的答案空白。
+          const stem = q.stem;
+          const slot = stem.match(/（[ 　]*）|\([ 　]*\)/u);
+          let base;
+          let tail;
+          if (slot) {
+            base = stem.slice(0, slot.index);
+            tail = stem.slice(slot.index + slot[0].length);
+          } else {
+            base = stem.replace(/[。！？.?!]$/u, '');
+            tail = stem.slice(base.length) || '。';
+          }
+          blank = h('button', {
+            type: 'button',
+            'data-quiz-blank': idx,
+            'aria-expanded': isOpen,
+            'aria-controls': 'dsh-quiz-tray-' + idx,
+            'aria-label': '第' + q.number + '题，' + q.type + '，' + (answer || '未答') + gradeWord + '，展开或收起选项',
+            title: '点击选择答案',
             style: {
-              display: 'inline-block',
-              minWidth: '1.25em',
-              textAlign: 'center',
-              letterSpacing: '.04em',
-              borderBottom: answer ? 'none' : '1px dashed currentColor',
+              display: 'inline-flex',
+              alignItems: 'baseline',
+              justifyContent: 'center',
+              verticalAlign: 'baseline',
+              padding: '0 2px',
+              margin: '0 2px',
+              lineHeight: 1.8,
+              whiteSpace: 'nowrap',
+              font: 'inherit',
+              fontWeight: 600,
+              fontVariantNumeric: 'tabular-nums',
+              color: blankColor,
+              background: blankBg,
+              border: 0,
+              borderRadius: '6px',
+              cursor: 'pointer',
+              boxShadow: isOpen ? 'inset 0 0 0 1.5px ' + blankColor : 'none',
             },
-          }, answer || '\u3000'),
-          '）'
-        );
+            onClick: () => {
+              setOpenIdx(isOpen ? null : idx);
+              setStatusNote('');
+            },
+          },
+            '（',
+            h('span', {
+              style: {
+                display: 'inline-block',
+                minWidth: '1.25em',
+                textAlign: 'center',
+                letterSpacing: '.04em',
+                borderBottom: answer ? 'none' : '1px dashed currentColor',
+              },
+            }, answer || '\u3000'),
+            '）'
+          );
+          fillNodes = [h('span', null, q.number + '. ' + base), blank, h('span', null, tail)];
+        }
 
         const statusBadge = info ? h('span', {
           'data-quiz-status': info.status,
@@ -664,12 +1148,10 @@ window.__ModuleLoader__.load({
             style: { fontSize: '12px', fontWeight: 400, color: T.muted, marginRight: '6px' },
           }, q.type) : null,
           statusBadge,
-          h('span', null, q.number + '. ' + base),
-          blank,
-          h('span', null, tail)
+          ...fillNodes
         );
 
-        const tray = isOpen ? h('div', {
+        const tray = !isFill && isOpen ? h('div', {
           id: 'dsh-quiz-tray-' + idx,
           'data-quiz-tray': idx,
           role: 'group',
@@ -736,7 +1218,7 @@ window.__ModuleLoader__.load({
           }, '收起')
         ) : null;
 
-        const choices = h('div', { style: { display: 'grid', gap: '1px', marginTop: '4px' } },
+        const choices = isFill ? null : h('div', { style: { display: 'grid', gap: '1px', marginTop: '4px' } },
           q.options.map((text, oi) => {
             const selected = chosen.includes(oi);
             const keyText = q.type === '判断' ? '' : (LETTERS[oi] || String(oi + 1));
@@ -782,12 +1264,24 @@ window.__ModuleLoader__.load({
           })
         );
 
+        const fillAnswerLine = isFill && graded && info ? h('div', {
+          'data-quiz-correct-answer': info.correctKey,
+          style: {
+            margin: '-3px 0 8px 2px',
+            fontSize: '12.5px',
+            lineHeight: 1.65,
+            color: T.success,
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+          },
+        }, '正确答案：' + (info.correctNorm.some(Boolean) ? fillDisplay(info.correctParts) : '未提供')) : null;
+
         return h('section', {
           key: idx,
           'data-quiz-item': idx,
           'aria-label': '第' + q.number + '题，' + q.type,
           style: { marginBottom: '14px', minWidth: 0 },
-        }, stemEl, tray, choices);
+        }, stemEl, fillAnswerLine, tray, choices);
       }
 
       const startIdx = Math.min(page * pageSize, Math.max(0, total - 1));
@@ -971,7 +1465,21 @@ window.__ModuleLoader__.load({
               cursor: fillDisabled ? 'default' : 'pointer',
               whiteSpace: 'nowrap',
             },
-          }, fillLabel)
+          }, fillLabel),
+          graded ? h('button', {
+            type: 'button',
+            'data-quiz-export': 'txt',
+            title: '导出包含题目、你的作答与正确答案的 TXT 文件',
+            onClick: () => handleExport('txt'),
+            style: ghostButtonStyle({ fontSize: '12.5px', padding: '4px 10px' }),
+          }, '导出 TXT') : null,
+          graded ? h('button', {
+            type: 'button',
+            'data-quiz-export': 'md',
+            title: '导出包含题目、你的作答与正确答案的 Markdown 文件',
+            onClick: () => handleExport('md'),
+            style: ghostButtonStyle({ fontSize: '12.5px', padding: '4px 10px' }),
+          }, '导出 MD') : null
         ),
         h('p', {
           role: 'status',
@@ -1132,13 +1640,8 @@ window.__ModuleLoader__.load({
      */
     function QuizTail(props) {
       const { turn, sessionId, inputActions, useChat } = props || {};
-      const entry = useQuizPanel(sessionId);
-      const quizNode = useChat ? useChat(findLatestQuizNode) : undefined;
-      const gradeNode = useChat ? useChat(findLatestGradeNode) : undefined;
-      const quizRoot = quizNode && quizNode.data ? quizNode.data.root : undefined;
-      const gradeRoot = gradeNode && gradeNode.data ? gradeNode.data.root : undefined;
-      const sheet = useMemo(() => (quizRoot ? readSheet(quizRoot) : null), [quizRoot]);
-      const grade = useMemo(() => (gradeRoot ? readGrading(gradeRoot) : null), [gradeRoot]);
+      const selection = (useChat ? useChat(selectLatestQuizState) : null) || EMPTY_SELECTION;
+      const { quizNode, gradeNode, quizRoot, gradeRoot, sheet, grade } = selection;
       const gradeMatches = !!(sheet && grade
         && (!grade.title || grade.title === sheet.title)
         && nodeSeq(gradeNode) >= nodeSeq(quizNode));
@@ -1156,6 +1659,21 @@ window.__ModuleLoader__.load({
       }, [ready, key, sheet, inputActions, sessionId]);
 
       if (!ready) return null;
+      return h(QuizPanelBody, {
+        key,
+        cardKey: key,
+        sessionId,
+        inputActions,
+        sheet,
+        grading,
+      });
+    }
+
+    /** 只在当前回复确实挂载了题卡时订阅面板 store，避免历史里每个 turnTail 都监听全局更新。 */
+    function QuizPanelBody(props) {
+      const { cardKey, sessionId, inputActions, sheet, grading } = props || {};
+      const entry = useQuizPanel(sessionId);
+      const key = cardKey;
       const sid = sessionKey(sessionId);
       const sameEntry = !!(entry && entry.key === key);
       const hidden = sameEntry && !!entry.hidden;
